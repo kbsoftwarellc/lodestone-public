@@ -4,6 +4,24 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.5.0 — 2026-11-29
+- Focus mode (F3 replaces the old waypoint). In game, look at a marker and press F3
+  (nothing near the middle of the screen: the nearest one). On the map, point at any
+  icon and press F3. Press F3 again to stop.
+- While focused, the compass, minimap and in-world markers show only that target,
+  plus a real tracked Pal, which still comes first. The map keeps all its icons and
+  rings the target.
+- Text under the compass: name, distance, which way to turn, how far up or down.
+  Needs `WorldMarker=1`, like the in-world markers.
+- Way in: stand at the entrance to a focused target and press F4. From then on the
+  focus leads there first, then (within 15 m of it) to the target. F4 in the same
+  spot removes it. Saved in `ways_in.txt` next to `settings.txt`, which can be shared.
+  These are straight-line directions, not a route around obstacles.
+- Tips for two hard effigies (Exp Bonus, desert and snow).
+- Ends by itself when an effigy or note is collected, a Pal is caught or defeated, or
+  a Pal or egg is gone or not seen for 3 minutes. A target that stays put is kept
+  after a restart.
+
 ## 0.4.5 — 2026-11-29 (commit ad5bcff, DLL sha256 778759e7…)
 - The effigy type list no longer offers Move Speed (Mimog Effigy): none are placed
   in the world. Guides say you get one for catching 5 of a species. Any type with
