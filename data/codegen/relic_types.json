@@ -839,12 +839,12 @@
   "x": -43290,
   "y": 222904
  },
- "E4CCA3164C726E1322ACF4A59F349723": {
+ "6EF30CB4472A23B0EEAB539281DF907B": {
   "type": 0,
   "name": "CapturePower",
   "class": "BP_LevelObject_Relic_C",
-  "x": -116368,
-  "y": 236065
+  "x": -115332,
+  "y": 254418
  },
  "C8C21B0146CF197B384A0DA265E8D688": {
   "type": 0,
@@ -1543,8 +1543,8 @@
   "type": 10,
   "name": "ExpBonus",
   "class": "BP_LevelObject_Relic_LazyDragon_C",
-  "x": -2,
-  "y": 2
+  "x": 159960,
+  "y": 91220
  },
  "550EDF6940B6ED14E7766ABEAF65F0C9": {
   "type": 10,

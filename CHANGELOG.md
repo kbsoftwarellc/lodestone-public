@@ -4,6 +4,18 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.4.4 — 2026-11-29
+- Fixed two effigy markers that led nowhere. The Exp Bonus effigy drawn inside a
+  snow mountain at map (-344, 270) is really at (-145, 618), 512 m up. The Capture
+  Power marker at (170, 16) was for an effigy no longer in the game; the one the
+  game has now, at (210, 19), is added. Every effigy marker now matches the game
+  files (407 of 407, by ID and position).
+- Fixed 576 ore and berry points drawn in the wrong place: Ore 224, Coal 194, Pure
+  Quartz 70, Sulfur 55, Red Berries 33. Their game data is an offset from a
+  placement box and was used as a map position; 455 of them sat on the map's
+  center. A few heights may be off.
+- Extraction tools read the real position field and apply parent transforms.
+
 ## 0.4.3 — 2026-11-29 (commit 692690b, DLL sha256 93d4b2ab…)
 - In-world markers that are out of view (behind you, off to a side, above or below)
   no longer disappear: they move to a ring around the middle of the screen, with an

@@ -2,7 +2,7 @@ import os, sys, json, struct, collections
 sys.path.insert(0, os.environ['SCRATCH'])
 # This tool's own uecell.py wins over any older copy left in $SCRATCH.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from uecell import parse, first_triple
+from uecell import parse, actor_location
 
 W = os.environ['SCRATCH'] + '/world'
 PREFIXES = ('BP_PalMapObjectSpawner_', 'BP_LevelObject_OilField', 'BP_MapObject_DamagableRock')
@@ -34,14 +34,9 @@ for root, _, files in os.walk(W):
             if e['outer'] in targets:
                 children[e['outer']].append(e)
         for idx, cls in targets.items():
-            pos = None
-            kids = sorted(children.get(idx, []), key=lambda e: (e['name'] != 'DefaultSceneRoot',))
-            for k in kids:
-                if uexp is None:
-                    uexp = open(p.replace('.umap','.uexp'),'rb').read()
-                blob = uexp[k['off']-header : k['off']-header+k['size']]
-                pos = first_triple(blob)
-                if pos: break
+            if uexp is None:
+                uexp = open(p.replace('.umap','.uexp'),'rb').read()
+            pos = actor_location(idx, children.get(idx, []), imps, exps, uexp, header)
             if pos:
                 out[cls].append([round(pos[0],2), round(pos[1],2), round(pos[2],2), os.path.basename(p)])
 print(f"{nparsed} cells parsed, {errors} errors")

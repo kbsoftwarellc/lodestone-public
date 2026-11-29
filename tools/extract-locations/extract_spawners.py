@@ -5,9 +5,9 @@ Pak-native version of extract_locations.py: no repak unpack, no extracted tree o
 disk. Walks every MainWorld_5 World Partition cell
 (`Pal/Content/Pal/Maps/MainWorld_5/PL_MainWorld5/_Generated_/*.umap`, ~10k cells),
 finds the actor exports whose class import matches one of the requested classes,
-and takes the actor position from its root component in the cell's .uexp -- the
-same rule extract_locations.py uses (DefaultSceneRoot child first, first plausible
-FVector of its body). The .uexp is only read for cells that contain a match.
+and takes the actor position from its root component in the cell's .uexp, plus the
+transforms of any actors it is attached to (uecell.actor_location, the same rule
+extract_locations.py uses). The .uexp is only read for cells that contain a match.
 
     python3 extract_spawners.py OUT.json CLASS [CLASS ...] [--raw RAW.json]
 
@@ -102,11 +102,7 @@ def walk(pak, patterns, maps=None):
             if e["outer"] in targets:
                 children[e["outer"]].append(e)
         for idx, cls in targets.items():
-            pos = None
-            for k in sorted(children.get(idx, []), key=lambda e: e["name"] != "DefaultSceneRoot"):
-                pos = uecell.first_triple(uexp[k["off"] - header: k["off"] - header + k["size"]])
-                if pos:
-                    break
+            pos = uecell.actor_location(idx, children.get(idx, []), imps, exps, uexp, header)
             if pos:
                 out[cls].append((round(pos[0], 2), round(pos[1], 2), round(pos[2], 2), fn))
             else:

@@ -66,7 +66,7 @@
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.4.3"
+#define LODESTONE_VERSION L"0.4.4"
 #include "cairn_project.hpp"
 
 namespace CairnMap
