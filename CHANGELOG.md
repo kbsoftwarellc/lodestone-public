@@ -4,6 +4,14 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.4.2 — 2026-11-29
+- Track a Pal: a spawn point is ruled out as soon as another Pal from its list is
+  seen there, before you reach it (a point spawns one group at a time). It stays
+  hidden while that Pal is there and for 10 minutes after. The Pal must be wild,
+  within 30 m of the point, and clearly nearest to it; Pals that can come with the
+  tracked one do not count. A real tracked Pal still always wins.
+- Hidden points no longer stay hidden when you switch to another Pal.
+
 ## 0.4.1 — 2026-11-29
 - Items inside dungeons no longer show as pins on the map, or on the compass and
   minimap while you are on the surface: all Life Lotus (700) and Dog Coins (128),

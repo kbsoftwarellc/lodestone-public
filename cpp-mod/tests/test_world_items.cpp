@@ -1,6 +1,7 @@
 // Native unit test for the in-world item picker and the height tables (no engine).
 #include "../mods/CairnMap/src/cairn_data.hpp"
 #include "../mods/CairnMap/src/cairn_point_z.hpp"
+#include "../mods/CairnMap/src/cairn_spawn_tell.hpp"
 #include "../mods/CairnMap/src/cairn_world_items.hpp"
 
 #include <cstdio>
@@ -78,6 +79,26 @@ int main()
         check(reachable(-60000, -61000.0) && reachable(-60000, -50000.0), "in the room with it");
         check(!reachable(-60000, -75000.0) && !reachable(-60000, -42000.0), "not from a room above or below");
         check(reachable(500, -60000.0), "surface points are never filtered");
+    }
+    // Which spawn point a Pal came from: area 1 can spawn it, area 2 cannot.
+    {
+        using SpawnTell::owner;
+        using Points = std::vector<SpawnTell::Point>;
+        const auto can = [](uint32_t area) { return area == 1; };
+        check(owner(Points{{0, 0, 0, 1}}, 2000, 0, 0, can) == 0, "near its point");
+        check(owner(Points{{0, 0, 0, 1}}, 3500, 0, 0, can) == -1, "wandered too far");
+        check(owner(Points{{0, 0, 0, 2}}, 100, 0, 0, can) == -1, "a point that cannot spawn it");
+        check(owner(Points{{0, 0, 0, 2}, {1500, 0, 0, 1}}, 100, 0, 0, can) == 1, "skips one that cannot");
+        check(owner(Points{{0, 0, 0, 1}, {2500, 0, 0, 1}}, 1200, 0, 0, can) == SpawnTell::kUnclear,
+              "between two: unclear");
+        check(owner(Points{{2500, 0, 0, 1}, {0, 0, 0, 1}}, 500, 0, 0, can) == 1, "clearly the nearer one");
+        check(owner(Points{{0, 0, 0, 1}, {0, 0, 0, 1}}, 0, 0, 0, can) == 0, "one point listed twice");
+        check(owner(Points{{0, 0, 0, 1}, {0, 0, 0, 3}}, 0, 0, 0, [](uint32_t) { return true; }) ==
+                  SpawnTell::kUnclear,
+              "two areas on one spot: unclear");
+        check(owner(Points{{0, 0, 0, 1}, {5800, 0, 0, 1}}, 2900, 0, 0, can) == SpawnTell::kUnclear, "a rival just out of reach counts");
+        check(owner(Points{{0, 0, 0, 1}}, 100, 0, 2500, can) == -1, "flying over it");
+        check(owner(Points{}, 0, 0, 0, can) == -1, "no points");
     }
     // The height tables line up with the points they belong to.
     check(std::size(Data::kLayerZ) == std::size(Data::kLayers), "one height table per layer");

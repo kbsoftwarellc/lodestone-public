@@ -60,11 +60,12 @@
 #include "cairn_relic_z.hpp"
 #include "cairn_point_z.hpp"
 #include "cairn_world_items.hpp"
+#include "cairn_spawn_tell.hpp"
 
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.4.1"
+#define LODESTONE_VERSION L"0.4.2"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -2026,6 +2027,31 @@ inline bool g_wp_on = false;
         };
         std::vector<TrackPt> m_track_pts;   // every kept spawn point (place_tracked_pal)
         std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_track_cleared;
+        // Points hidden because another Pal from the same area's list is standing there
+        // (Kenny 11-29: "I see something spawned there so I know immediately it's not a
+        // mimog spawn"), and which one. A subset of m_track_cleared. See apply_tells.
+        std::unordered_map<uint64_t, std::wstring> m_track_told;
+        std::wstring m_cleared_pal;   // species m_track_cleared / m_track_told belong to
+        // Every surface spawn point in the world and every species each area can spawn:
+        // fixed tables, read once. Per tracked Pal: the areas whose points are marked, with
+        // the species that can come WITH it (so seeing one says nothing).
+        std::vector<SpawnTell::Point> m_spawn_pts;
+        std::unordered_map<uint32_t, std::unordered_set<std::wstring>> m_area_species;
+        std::unordered_map<uint32_t, std::unordered_set<std::wstring>> m_track_areas;
+        std::unordered_set<std::wstring> m_tell_species;   // any species that can be a tell
+        size_t m_tell_seen = 0, m_tell_matched = 0, m_tell_unclear = 0;   // since the last log line
+        std::chrono::steady_clock::time_point m_next_tell_log{};
+        // Hidden points are about ONE species: start over when another is tracked.
+        auto reset_cleared_if_retargeted() -> void
+        {
+            if (m_cleared_pal != g_track_pal)
+            {
+                m_cleared_pal = g_track_pal;
+                m_track_cleared.clear();
+                m_track_told.clear();
+                m_track_reach.clear();
+            }
+        }
         // What the tracked-Pal target is. A real Pal always beats a possible spawn point,
         // however far away it is (Kenny 11-29): seen now, else seen lately, else a point.
         enum TrackKind : int
@@ -2088,6 +2114,7 @@ inline bool g_wp_on = false;
             }
             if (now - it->second > kTrackForget)
             {
+                m_track_told.erase(it->first);
                 m_track_cleared.erase(it);
                 return false;
             }
@@ -5066,8 +5093,14 @@ inline bool g_wp_on = false;
         // players themselves), and Pals the game marks uncapturable or dead.
         // Every WILD, living Pal of the tracked species in the scanned character list (same
         // reads as nearest_uncaught_among below). `gone` gets the ones that are dead or owned.
+        // `others` gets the wild, living Pals of a species that can be a tell.
+        struct OtherPal
+        {
+            double x, y, z;
+            std::wstring species;
+        };
         auto gather_tracked(const std::vector<UObject*>& chars, std::vector<TrackHit>& live,
-                            std::vector<UObject*>& gone) -> void
+                            std::vector<UObject*>& gone, std::vector<OtherPal>& others) -> void
         {
             const SaveParamOffsets& off = save_param_offsets();
             if (off.character_id < 0 || g_track_pal.empty())
@@ -5097,8 +5130,17 @@ inline bool g_wp_on = false;
                     continue;
                 }
                 const FName id = *reinterpret_cast<const FName*>(save + off.character_id);
-                if (Collected::species_key(id.ToString()) != want)
+                std::wstring species = Collected::species_key(id.ToString());
+                if (species != want)
                 {
+                    Engine::ParamsIsRarePal other_dead{};
+                    double ox = 0, oy = 0, oz = 0;
+                    if (m_tell_species.contains(species) && is_wild(*indiv) &&
+                        !(Engine::call(*indiv, L"IsDead", other_dead) && other_dead.ReturnValue) &&
+                        Engine::actor_location(c, ox, oy, oz) && (ox != 0.0 || oy != 0.0))
+                    {
+                        others.push_back({ox, oy, oz, std::move(species)});
+                    }
                     continue;
                 }
                 Engine::ParamsIsRarePal dead{};
@@ -5527,18 +5569,106 @@ inline bool g_wp_on = false;
             }
         }
 
+        // Hide the marked points another Pal clearly came from, unless a tracked one is
+        // right there too. Kept hidden for as long as that Pal stays. Returns how many are new.
+        auto apply_tells(const std::vector<OtherPal>& others, const std::vector<TrackHit>& live, double px,
+                         double py, std::chrono::steady_clock::time_point now) -> size_t
+        {
+            if (others.empty() || m_track_areas.empty())
+            {
+                return 0;
+            }
+            // Only points around the player can have a loaded Pal next to them.
+            constexpr double kNear = 50000.0;   // 500 m
+            std::vector<SpawnTell::Point> pts;
+            for (const auto& p : m_spawn_pts)
+            {
+                if (std::abs(p.x - px) <= kNear && std::abs(p.y - py) <= kNear)
+                {
+                    pts.push_back(p);
+                }
+            }
+            size_t newly = 0;
+            std::wstring who;
+            for (const auto& o : others)
+            {
+                const int i = SpawnTell::owner(pts, o.x, o.y, o.z, [&](uint32_t area) {
+                    const auto it = m_area_species.find(area);
+                    return it != m_area_species.end() && it->second.contains(o.species);
+                });
+                ++m_tell_seen;
+                m_tell_unclear += i == SpawnTell::kUnclear ? 1 : 0;
+                if (i < 0)
+                {
+                    continue;   // not near a point that can spawn it, or could be either of two
+                }
+                ++m_tell_matched;
+                const SpawnTell::Point& p = pts[static_cast<size_t>(i)];
+                const auto area = m_track_areas.find(p.area);
+                if (area == m_track_areas.end() || area->second.contains(o.species) ||
+                    std::any_of(live.begin(), live.end(), [&](const TrackHit& h) {
+                        return std::hypot(h.x - p.x, h.y - p.y) < kTrackOccupiedUU;
+                    }))
+                {
+                    continue;   // not a marked point / comes with the tracked Pal / one is here
+                }
+                const uint64_t key = track_key(p.x, p.y);
+                if (m_track_cleared.insert_or_assign(key, now).second)
+                {
+                    ++newly;
+                    who = o.species;
+                }
+                m_track_told[key] = o.species;
+                m_track_reach.erase(key);
+            }
+            // How well the matching works, for tuning SpawnTell's distances: counts every
+            // look (about one a second per Pal), not different Pals.
+            if (now >= m_next_tell_log)
+            {
+                m_next_tell_log = now + std::chrono::seconds(60);
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone] spawn tells: {} looks at other Pals, {} matched to a point, {} unclear, "
+                        "{} not near one; {} point(s) hidden by them\n"),
+                    m_tell_seen, m_tell_matched, m_tell_unclear, m_tell_seen - m_tell_matched - m_tell_unclear,
+                    m_track_told.size());
+                m_tell_seen = m_tell_matched = m_tell_unclear = 0;
+            }
+            if (newly)
+            {
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone] tracked Pal '{}': {} spawn point(s) ruled out, another Pal spawned there "
+                        "(last: {}) -- hidden for 10 min ({} hidden)\n"),
+                    g_track_pal.c_str(), newly, who, m_track_cleared.size());
+            }
+            return newly;
+        }
+
         // One line per new sighting. A point hidden here moments ago = kTrackSettle may be
-        // too short.
+        // too short. One next to a point a tell hid = that tell may have been wrong.
         auto log_spotted(const TrackHit& h, double px, double py, std::chrono::steady_clock::time_point now) -> void
         {
             const double dist = std::hypot(h.x - px, h.y - py) / 100.0;
             long long hid_ms = -1;
             for (const auto& t : m_track_pts)
             {
-                const auto cit = m_track_cleared.find(track_key(t.x, t.y));
-                if (cit == m_track_cleared.end() || std::hypot(h.x - t.x, h.y - t.y) >= kTrackOccupiedUU)
+                const uint64_t key = track_key(t.x, t.y);
+                const auto cit = m_track_cleared.find(key);
+                const double off = std::hypot(h.x - t.x, h.y - t.y);
+                if (cit == m_track_cleared.end() || off >= kTrackOccupiedUU)
                 {
                     continue;
+                }
+                const auto told = m_track_told.find(key);
+                if (told != m_track_told.end())
+                {
+                    if (off <= SpawnTell::kReach)
+                    {
+                        Output::send<LogLevel::Default>(
+                            STR("[Lodestone] tracked Pal '{}' is {:.0f}m from a point ruled out by {} "
+                                "(wrong tell?)\n"),
+                            g_track_pal.c_str(), off / 100.0, told->second);
+                    }
+                    continue;   // not about kTrackSettle
                 }
                 const long long ms =
                     std::chrono::duration_cast<std::chrono::milliseconds>(now - cit->second).count();
@@ -5797,8 +5927,11 @@ inline bool g_wp_on = false;
                     {
                         std::vector<TrackHit> live;
                         std::vector<UObject*> gone;
-                        gather_tracked(objs, live, gone);
+                        std::vector<OtherPal> others;
+                        reset_cleared_if_retargeted();
+                        gather_tracked(objs, live, gone, others);
                         update_sights(live, gone, px, py, pz, pal_walk_at, now);
+                        const size_t told = apply_tells(others, live, px, py, now);
                         size_t newly = 0;
                         for (const auto& t : m_track_pts)
                         {
@@ -5849,7 +5982,7 @@ inline bool g_wp_on = false;
                             tn.has_z = true;
                             tn.dist = pick_d;
                         }
-                        if (newly || target != m_track_kind)
+                        if (newly || told || target != m_track_kind)
                         {
                             m_next_compass_recompute = {};   // show the new target now, not in up to 1 s
                         }
@@ -5918,6 +6051,55 @@ inline bool g_wp_on = false;
             }
         }
 
+        // The species (Pals and humans) one DT_PalWildSpawner row spawns.
+        static auto add_row_species(const uint8_t* row, std::unordered_set<std::wstring>& out) -> void
+        {
+            for (size_t off : {size_t{0x24}, size_t{0x2C}, size_t{0x44}, size_t{0x4C}, size_t{0x64}, size_t{0x6C}})
+            {
+                const auto* fn = reinterpret_cast<const FName*>(row + off);   // Pal_n / NPC_n
+                if (!fn->GetComparisonIndex().IsNone())
+                {
+                    out.insert(Collected::species_key(fn->ToString()));
+                }
+            }
+        }
+
+        // m_spawn_pts + m_area_species, once: the tables never change while playing.
+        auto build_spawn_tables(UDataTable* placement, UDataTable* wild) -> void
+        {
+            if (!m_spawn_pts.empty() && !m_area_species.empty())
+            {
+                return;
+            }
+            m_spawn_pts.clear();
+            m_area_species.clear();
+            for (auto& kv : wild->GetRowMap())
+            {
+                if (const uint8_t* row = kv.Value)
+                {
+                    add_row_species(row, m_area_species[*reinterpret_cast<const uint32_t*>(row + 0x10)]);
+                }
+            }
+            for (auto& kv : placement->GetRowMap())
+            {
+                const uint8_t* row = kv.Value;
+                if (!row)
+                {
+                    continue;
+                }
+                const uint32_t area = *reinterpret_cast<const uint32_t*>(row + 0x18);
+                const double x = *reinterpret_cast<const double*>(row + 0x28);
+                const double y = *reinterpret_cast<const double*>(row + 0x30);
+                const double z = *reinterpret_cast<const double*>(row + 0x38);
+                if (z >= -15000.0 && (x != 0.0 || y != 0.0) && m_area_species.contains(area))
+                {
+                    m_spawn_pts.push_back({x, y, z, area});
+                }
+            }
+            Output::send<LogLevel::Default>(STR("[Lodestone] spawn points: {} in {} areas\n"), m_spawn_pts.size(),
+                                            m_area_species.size());
+        }
+
         auto place_tracked_pal(UClass* image_class) -> size_t
         {
             if (g_track_pal.empty() || !m_calibration)
@@ -5926,10 +6108,14 @@ inline bool g_wp_on = false;
             }
             UDataTable* placement = nullptr;
             UDataTable* wild = nullptr;
+            reset_cleared_if_retargeted();
+            m_track_areas.clear();
+            m_tell_species.clear();
             if (!spawner_tables(placement, wild))
             {
                 return 0;
             }
+            build_spawn_tables(placement, wild);
             // Match on FName ComparisonIndex (the 4-byte name id at offset 0 of every
             // FName -- stable regardless of the FName layout; Pal/Spawner names carry
             // Number 0, so the index alone identifies them). FNAME_Find: never mint a
@@ -5948,6 +6134,7 @@ inline bool g_wp_on = false;
                 bool day = false, night = false, anytime = false;
             };
             std::unordered_map<uint32_t, AreaStat> areas;
+            std::unordered_map<uint32_t, std::unordered_set<std::wstring>> with_it;   // species in the Pal's own rows
             for (auto& kv : wild->GetRowMap())
             {
                 uint8_t* row = kv.Value;
@@ -5966,6 +6153,7 @@ inline bool g_wp_on = false;
                     {
                         a.mine += wd;
                         ++a.mine_rows;
+                        add_row_species(row, with_it[*reinterpret_cast<uint32_t*>(row + 0x10)]);
                         const uint8_t t = row[0x20];   // OnlyTime
                         (t == 1 ? a.day : t == 2 ? a.night : a.anytime) = true;
                         break;
@@ -6042,6 +6230,14 @@ inline bool g_wp_on = false;
                 {
                     ++kept_areas;
                     pts.insert(pts.end(), v.begin(), v.end());
+                    const auto& with = m_track_areas[k] = with_it[k];
+                    for (const auto& sp : m_area_species[k])
+                    {
+                        if (!with.contains(sp))
+                        {
+                            m_tell_species.insert(sp);
+                        }
+                    }
                     any_day |= a.day;
                     any_night |= a.night;
                     any_time |= a.anytime;
