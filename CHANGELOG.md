@@ -4,6 +4,26 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.4.0 — 2026-11-29
+- In-world markers for every item on a layer that is on, as you get close: ore,
+  chests, eggs, notes, dungeons, towers and the rest. Height included, so the icon
+  sits on the item. Effigies and notes show within `WorldMarkerRange` (300 m),
+  everything else within `WorldItemRange` (150 m, 0 = off).
+- At most `WorldItemMax` icons at once (20, up to 30), nearest first and 5 per
+  layer. The nearest of each layer also shows its name and distance.
+- Distance counts height, so dungeon items (Life Lotus, Dog Coins) show only when
+  you are in there with them. Enemy Camps and most Kinship Peaches have no known
+  height: their icon is level with you (right direction, no up/down).
+- Effigy and note markers no longer need the map opened first, and never show one
+  you have already collected. Fast travel, towers and sealed realms still need the
+  map opened once.
+- A marker on a live thing (egg, dungeon, schematic, Pal) goes away as soon as the
+  game removes it. Ore, chests and other fixed spots stay: the mod cannot tell
+  whether one has been emptied.
+- Collected notes: names are compared without upper/lower case, and the check now
+  notices any change to the list, not just its length. A possible fix for notes
+  that stayed on the compass after being collected.
+
 ## 0.3.3 — 2026-11-29 (commit 67ead89, DLL sha256 c2f9323f…)
 - Track a Pal: a real one always beats a possible spawn spot, however far away it
   is. The target is the nearest one in view, else one seen in the last 3 minutes

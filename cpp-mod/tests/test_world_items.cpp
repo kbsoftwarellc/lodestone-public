@@ -1,0 +1,110 @@
+// Native unit test for the in-world item picker and the height tables (no engine).
+#include "../mods/CairnMap/src/cairn_data.hpp"
+#include "../mods/CairnMap/src/cairn_point_z.hpp"
+#include "../mods/CairnMap/src/cairn_world_items.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <iterator>
+
+using namespace CairnMap;
+
+static void check(bool ok, const char* what)
+{
+    if (!ok)
+    {
+        std::printf("FAIL: %s\n", what);
+        std::exit(1);
+    }
+}
+
+static auto item(int layer, uint64_t key, double dist) -> WorldItems::Item
+{
+    WorldItems::Item it;
+    it.layer = layer;
+    it.key = key;
+    it.dist = dist;
+    return it;
+}
+
+int main()
+{
+    // Nearest first, capped per layer, so a dense layer leaves room for the rest.
+    {
+        std::vector<WorldItems::Item> in;
+        for (uint64_t i = 0; i < 50; ++i)
+        {
+            in.push_back(item(1, 100 + i, 10.0 + static_cast<double>(i)));
+        }
+        in.push_back(item(2, 7, 500.0));
+        const auto out = WorldItems::pick(in, 20, 5);
+        check(out.size() == 6, "5 of the dense layer + 1 other");
+        check(out.front().key == 100 && out.back().key == 7, "nearest first");
+        size_t labels = 0;
+        for (const auto& it : out)
+        {
+            labels += it.label ? 1 : 0;
+        }
+        check(labels == 2 && out[0].label && !out[1].label && out[5].label, "one label per layer, on its nearest");
+    }
+    // Total cap; stable order for equal distances; empty input.
+    {
+        std::vector<WorldItems::Item> in;
+        for (int i = 9; i >= 0; --i)
+        {
+            in.push_back(item(i, static_cast<uint64_t>(i) + 1, 100.0));
+        }
+        const auto out = WorldItems::pick(in, 3, 5);
+        check(out.size() == 3 && out[0].key == 1 && out[2].key == 3, "total cap, ties by key");
+        check(WorldItems::pick({}, 20, 5).empty(), "nothing in, nothing out");
+    }
+    // Height counts when known; unknown heights are level with the player.
+    {
+        WorldItems::Item it;
+        it.x = 300.0;
+        it.z = -40000.0;
+        it.has_z = true;
+        check(WorldItems::distance(it, 0, 0, 0) > 39999.0, "deep below is far");
+        it.has_z = false;
+        check(WorldItems::distance(it, 0, 0, 5000.0) == 300.0, "unknown height: flat distance");
+    }
+    // The height tables line up with the points they belong to.
+    check(std::size(Data::kLayerZ) == std::size(Data::kLayers), "one height table per layer");
+    check(std::size(Data::kNoteZ) == std::size(Data::kNotes), "one height per note");
+    for (const auto z : Data::kNoteZ)
+    {
+        check(z != INT32_MIN, "every note has a height");
+    }
+    size_t total = 0, known = 0;
+    bool lotus_seen = false;
+    for (size_t l = 0; l < std::size(Data::kLayers); ++l)
+    {
+        const auto& layer = Data::kLayers[l];
+        check(Data::kLayerZ[l].count == layer.count, "height count = point count");
+        const bool lotus = std::wcscmp(layer.key, L"Lotus") == 0;
+        lotus_seen = lotus_seen || lotus;
+        for (size_t i = 0; i < layer.count; ++i)
+        {
+            const int32_t z = Data::kLayerZ[l].z[i];
+            ++total;
+            known += z != INT32_MIN ? 1 : 0;
+            if (lotus)
+            {
+                // All of them are in dungeon interiors: never in reach from the surface above.
+                WorldItems::Item it;
+                it.x = layer.points[i].x;
+                it.y = layer.points[i].y;
+                it.z = z;
+                it.has_z = z != INT32_MIN;
+                check(it.has_z && WorldItems::distance(it, it.x, it.y, -2000.0) > 15000.0,
+                      "lotus not shown from the surface");
+            }
+        }
+    }
+    check(lotus_seen, "lotus layer found");
+    std::printf("heights known: %zu of %zu\n", known, total);
+    check(known * 100 > total * 99, "over 99% of points have a height");
+    std::puts("OK");
+    return 0;
+}
