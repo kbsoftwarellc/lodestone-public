@@ -4,7 +4,7 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.4.3 — 2026-11-29
+## 0.4.3 — 2026-11-29 (commit 692690b, DLL sha256 93d4b2ab…)
 - In-world markers that are out of view (behind you, off to a side, above or below)
   no longer disappear: they move to a ring around the middle of the screen, with an
   arrow toward them and the distance. Right = turn right, bottom = behind you.
