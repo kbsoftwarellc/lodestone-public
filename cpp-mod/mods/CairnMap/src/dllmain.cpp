@@ -66,7 +66,7 @@
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.4.3"
+#define LODESTONE_VERSION L"0.4.5"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -1669,6 +1669,15 @@ inline bool g_wp_on = false;
         static constexpr int kLetterBase = 22100;  // ..22125: filter Pal list by A..Z (base + c-'A')
         static auto is_pal_pick_id(int id) -> bool { return id >= kPalPagePrev && id < kRelicAll; }
         static auto is_relic_pick_id(int id) -> bool { return id >= kRelicAll && id < 22000; }
+        // Is any effigy of this type placed in the world? Move Speed (Mimog Effigy) has none:
+        // guides say it comes from catching 5 of a species. A filter for it only ever shows
+        // an empty map, which reads as "all collected".
+        static auto relic_type_placed(int t) -> bool
+        {
+            return t >= 0 && t < Data::kRelicTypeCount &&
+                   std::find(std::begin(Data::kEffigyType), std::end(Data::kEffigyType),
+                             static_cast<uint8_t>(t)) != std::end(Data::kEffigyType);
+        }
         static auto is_menu_ctrl_id(int id) -> bool { return id >= 22000 && id < 23000; }
         // Dynamic label for the EFFIGIES toggle row ("Effigies: <type>"); member so its
         // c_str() outlives the panel build, like m_pal_label.
@@ -2463,7 +2472,7 @@ inline bool g_wp_on = false;
                 try
                 {
                     const int t = std::stoi(it->second);   // stops at trailing CR/space
-                    g_track_relic = (t >= 0 && t < Data::kRelicTypeCount) ? t : -1;
+                    g_track_relic = relic_type_placed(t) ? t : -1;   // none to find: show all
                 }
                 catch (...)
                 {
@@ -3062,6 +3071,10 @@ inline bool g_wp_on = false;
                              PanelItem::Pick, m_stage_relic < 0});
                 for (int t = 0; t < Data::kRelicTypeCount; ++t)
                 {
+                    if (!relic_type_placed(t))
+                    {
+                        continue;   // nothing on the map to show
+                    }
                     // Each type row shows that relic's own Pal-statue icon.
                     v.push_back({PanelItem::Row, Data::kRelicTypeName[t], kRelicPickBase + t,
                                  Data::kRelicTypeIcon[t], 1.0f, 1.0f, 1.0f, PanelItem::Pick, m_stage_relic == t});
@@ -6775,7 +6788,7 @@ inline bool g_wp_on = false;
             else
             {
                 const int t = id - kRelicPickBase;
-                if (t >= 0 && t < Data::kRelicTypeCount)
+                if (relic_type_placed(t))
                 {
                     m_stage_relic = t;
                 }
