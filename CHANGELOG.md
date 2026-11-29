@@ -4,7 +4,7 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.4.4 — 2026-11-29
+## 0.4.4 — 2026-11-29 (commit 53477b1, DLL sha256 d0f84b75…)
 - Fixed two effigy markers that led nowhere. The Exp Bonus effigy drawn inside a
   snow mountain at map (-344, 270) is really at (-145, 618), 512 m up. The Capture
   Power marker at (170, 16) was for an effigy no longer in the game; the one the
