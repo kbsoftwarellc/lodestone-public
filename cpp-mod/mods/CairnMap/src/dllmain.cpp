@@ -63,11 +63,12 @@
 #include "cairn_spawn_tell.hpp"
 #include "cairn_offscreen.hpp"
 #include "cairn_focus.hpp"
+#include "cairn_hunt.hpp"
 
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.5.0"
+#define LODESTONE_VERSION L"0.6.0"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -1618,13 +1619,20 @@ inline bool g_wp_on = false;
         static constexpr int kCatchLayer = 1011;
         static constexpr const wchar_t* kCatchIcon = L"T_itemicon_PalSphere";
         static constexpr Engine::FLinearColor_ kCatchColor{0.45f, 0.85f, 1.0f, 1.0f};
+        // Hunting grounds: the few places where the most species still under CatchBelow can
+        // spawn (see cairn_hunt.hpp and place_hunt). Bounty art: in UI/InGame, checked
+        // against the pak index.
+        static constexpr int kHuntLayer = 1013;
+        static constexpr const wchar_t* kHuntIcon = L"T_icon_compass_Bounty";
+        static constexpr Engine::FLinearColor_ kHuntColor{1.0f, 0.62f, 0.20f, 1.0f};
+        static constexpr double kHuntDotPx = 40.0;
 
         static constexpr ExtraLayer kExtraLayers[] = {
             {kEffigyLayer, L"Effigies"},      {kNoteLayer, L"Notes"},   {kEggLayer, L"Eggs"},
             {kFastTravelLayer, L"FastTravel"}, {kTowerLayer, L"Tower"}, {kSealedLayer, L"SealedRealm"},
             {kPalSpeciesLayer, L"Pal"}, {kDungeonLayer, L"Dungeon"}, {kLuckyLayer, L"Lucky"},
             {kWaypointLayer, L"Waypoint"}, {kSchematicLayer, L"Schematic"}, {kCatchLayer, L"Catch"},
-            {kBossDungeonLayer, L"BossDungeon"}};
+            {kBossDungeonLayer, L"BossDungeon"}, {kHuntLayer, L"Hunt"}};
         // Dynamic panel label for the Pal layer ("Pal: <name>"); a member so its
         // c_str() outlives the panel build. Rebuilt in panel_items from g_track_pal.
         std::wstring m_pal_label = L"Pal";
@@ -1703,6 +1711,7 @@ inline bool g_wp_on = false;
         // to a prettified internal name if the reflected call yields nothing.
         std::unordered_map<std::wstring, std::wstring> m_pal_display;
         bool m_pal_display_built = false;
+        std::unordered_set<std::wstring> m_pal_named;   // ids the game has a name for (a real species)
         // Backs the const wchar_t* of the launcher / Apply / Cancel labels for the build's
         // lifetime (like m_pal_row_labels does for the species rows).
         std::wstring m_menu_launch_label = L"Configure";
@@ -3055,6 +3064,7 @@ inline bool g_wp_on = false;
                 v.push_back({PanelItem::Row, L"Lucky Pals", kLuckyLayer, kLuckyIcon, 1.0f, 0.84f, 0.20f});
                 m_catch_label = L"Pals: under " + std::to_wstring(g_catch_below) + L" caught";
                 v.push_back({PanelItem::Row, m_catch_label.c_str(), kCatchLayer, kCatchIcon, 0.45f, 0.85f, 1.0f});
+                v.push_back({PanelItem::Row, L"Hunting grounds", kHuntLayer, kHuntIcon, 1.0f, 0.62f, 0.20f});
             }
             else if (m_active_tab == 1)   // EFFIGIES tab: on/off summary + a type radio
             {
@@ -4516,6 +4526,7 @@ inline bool g_wp_on = false;
             resolve_one(kWaypointIcon);
             resolve_one(kSchematicIcon);
             resolve_one(kCatchIcon);
+            resolve_one(kHuntIcon);
             resolve_one(L"T_icon_map_player");   // minimap heading arrow
 
             if (resolved == want)
@@ -6325,6 +6336,406 @@ inline bool g_wp_on = false;
             return shown;
         }
 
+        // ---- Hunting grounds. The spawn tables are read once (they do not change while the
+        // game runs); the stops are planned again only when the list of needed species
+        // changes, about 2.5 ms for his 65 (native test on real data). Game thread, or the
+        // fallback driver under the state lock.
+        struct HuntSpecies
+        {
+            std::wstring key;    // species_key, as in m_capture_count
+            std::wstring name;
+        };
+        Hunt::World m_hunt;
+        std::vector<HuntSpecies> m_hunt_species;
+        std::vector<Hunt::Want> m_hunt_want;
+        std::vector<Hunt::Stop> m_hunt_stops;
+        std::unordered_set<std::wstring> m_hunt_bred;   // names PalBreed can breed right now
+        int m_hunt_version = 0;                         // +1 each time the stops are planned
+        std::chrono::steady_clock::time_point m_next_hunt{};
+        struct HuntLabel
+        {
+            UObject* text = nullptr;
+            int32_t idx = -1;
+            UObject* slot = nullptr;
+            UObject* parent = nullptr;   // only compared
+            std::wstring cur;
+            bool shown = false;
+        };
+        HuntLabel m_hunt_labels[Hunt::kMaxStops];
+
+        auto build_hunt_world() -> void
+        {
+            if (!m_hunt.points.empty())
+            {
+                return;
+            }
+            build_pal_display();   // species list + names, once per session
+            UDataTable* placement = nullptr;
+            UDataTable* wild = nullptr;
+            if (m_pal_species.empty() || !spawner_tables(placement, wild))
+            {
+                return;   // not loaded yet: the next map open tries again
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            Hunt::World w;
+            std::vector<HuntSpecies> species;
+            std::unordered_map<std::wstring, int> by_key;
+            for (const auto& id : m_pal_species)
+            {
+                // Quest copies, human NPCs and BOSS_ ids have no name of their own. No names
+                // at all = the lookup is unavailable: take everything rather than nothing.
+                if (!m_pal_named.empty() && !m_pal_named.contains(id))
+                {
+                    continue;
+                }
+                auto key = Collected::species_key(id);
+                if (by_key.emplace(key, static_cast<int>(species.size())).second)
+                {
+                    species.push_back({std::move(key), display_name(id)});
+                }
+            }
+            w.species = species.size();
+            std::unordered_map<uint32_t, int> area_of;   // SpawnerName -> index
+            std::vector<double> total;
+            std::unordered_map<std::wstring, int> seen_id;   // id -> species, -1 = not one
+            for (auto& kv : wild->GetRowMap())
+            {
+                uint8_t* row = kv.Value;
+                if (!row)
+                {
+                    continue;
+                }
+                const auto [it, fresh] = area_of.emplace(*reinterpret_cast<uint32_t*>(row + 0x10),
+                                                         static_cast<int>(w.areas.size()));
+                if (fresh)
+                {
+                    w.areas.emplace_back();
+                    total.push_back(0.0);
+                }
+                const auto area = static_cast<size_t>(it->second);
+                const float weight = *reinterpret_cast<float*>(row + 0x1C);
+                if (!(weight > 0.0f && weight < 1e6f))
+                {
+                    continue;
+                }
+                total[area] += weight;
+                const bool night = row[0x20] == 2;   // OnlyTime
+                std::vector<int> here;               // a row listing one species twice counts once
+                for (size_t off : {size_t{0x24}, size_t{0x44}, size_t{0x64}})   // Pal_1/2/3
+                {
+                    const auto* fn = reinterpret_cast<const FName*>(row + off);
+                    if (fn->GetComparisonIndex().IsNone())
+                    {
+                        continue;
+                    }
+                    const std::wstring id = fn->ToString();
+                    auto known = seen_id.find(id);
+                    if (known == seen_id.end())
+                    {
+                        const auto sp = by_key.find(Collected::species_key(id));
+                        known = seen_id.emplace(id, sp == by_key.end() ? -1 : sp->second).first;
+                    }
+                    const int sp = known->second;
+                    if (sp >= 0 && std::find(here.begin(), here.end(), sp) == here.end())
+                    {
+                        here.push_back(sp);
+                    }
+                }
+                for (int sp : here)
+                {
+                    auto& shares = w.areas[area];
+                    auto at = std::find_if(shares.begin(), shares.end(),
+                                           [sp](const Hunt::Share& x) { return x.species == sp; });
+                    if (at == shares.end())
+                    {
+                        shares.push_back({sp, 0.0, 0.0});
+                        at = shares.end() - 1;
+                    }
+                    at->any += weight;
+                    at->by_day += night ? 0.0 : weight;
+                }
+            }
+            for (size_t a = 0; a < w.areas.size(); ++a)
+            {
+                for (auto& x : w.areas[a])
+                {
+                    x.any /= total[a];   // > 0: only a row with a weight adds a share
+                    x.by_day /= total[a];
+                }
+            }
+            for (auto& kv : placement->GetRowMap())
+            {
+                uint8_t* row = kv.Value;
+                // SpawnerType Common + PlacementType Field: no bosses, no dungeons.
+                if (!row || row[0x20] != 0 || row[0x21] != 0)
+                {
+                    continue;
+                }
+                const auto it = area_of.find(*reinterpret_cast<uint32_t*>(row + 0x18));
+                const double x = *reinterpret_cast<double*>(row + 0x28);
+                const double y = *reinterpret_cast<double*>(row + 0x30);
+                const double z = *reinterpret_cast<double*>(row + 0x38);
+                if (it == area_of.end() || z < -15000.0 || (x == 0.0 && y == 0.0) ||
+                    !(std::abs(x) < 1e7 && std::abs(y) < 1e7))
+                {
+                    continue;
+                }
+                w.points.push_back({x, y, z, it->second});
+            }
+            Output::send<LogLevel::Default>(
+                STR("[Lodestone] hunting grounds: {} species, {} areas, {} field spots read in {}us\n"),
+                species.size(), w.areas.size(), w.points.size(),
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                    .count());
+            m_hunt = std::move(w);
+            m_hunt_species = std::move(species);
+        }
+
+        // PalBreed's plan, when that mod is installed next to this one: what it can breed
+        // from the Pals you hold goes last. No file = nothing is moved.
+        auto read_hunt_bred() -> void
+        {
+            std::wstring p = settings_path();   // ...\\Mods\\Lodestone\\settings.txt
+            for (int up = 0; up < 2; ++up)
+            {
+                const auto slash = p.find_last_of(L"\\/");
+                if (slash == std::wstring::npos)
+                {
+                    return;
+                }
+                p.resize(slash);
+            }
+            std::ifstream f((p + L"\\PalBreed\\Scripts\\plan.txt").c_str());
+            m_hunt_bred = f ? Hunt::breedable(f) : std::unordered_set<std::wstring>{};
+        }
+
+        auto hunt_count(int species) const -> int
+        {
+            const auto it = m_capture_count.find(m_hunt_species[static_cast<size_t>(species)].key);
+            return it == m_capture_count.end() ? 0 : it->second;
+        }
+
+        // Plan the stops again if the needed species changed since last time.
+        auto refresh_hunt() -> void
+        {
+            if (m_hunt.points.empty() || !m_capture_ok)
+            {
+                return;   // no counts yet: every species would look needed
+            }
+            std::vector<Hunt::Want> want(m_hunt_species.size(), Hunt::Want::No);
+            size_t first = 0, last = 0;
+            for (size_t i = 0; i < want.size(); ++i)
+            {
+                if (hunt_count(static_cast<int>(i)) < g_catch_below)
+                {
+                    const bool bred = m_hunt_bred.contains(m_hunt_species[i].name);
+                    want[i] = bred ? Hunt::Want::Last : Hunt::Want::First;
+                    ++(bred ? last : first);
+                }
+            }
+            if (m_hunt_version > 0 && want == m_hunt_want)
+            {
+                return;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            m_hunt_want = std::move(want);
+            m_hunt_stops = Hunt::plan(m_hunt, m_hunt_want);
+            ++m_hunt_version;
+            std::unordered_set<int> covered;
+            for (const auto& stop : m_hunt_stops)
+            {
+                for (const auto& f : stop.found)
+                {
+                    covered.insert(f.species);
+                }
+            }
+            Output::send<LogLevel::Default>(
+                STR("[Lodestone] hunting grounds: {} wild species under {} ({} of them breedable now); {} stops cover "
+                    "{} (planned in {}us)\n"),
+                first + last, g_catch_below, last, m_hunt_stops.size(), covered.size(),
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                    .count());
+            for (size_t i = 0; i < m_hunt_stops.size(); ++i)
+            {
+                const auto& stop = m_hunt_stops[i];
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone]   stop {}: map ({}, {}): {}\n"), i + 1,
+                    std::llround((stop.y - 158000.0) / 459.0), std::llround((stop.x + 123888.0) / 459.0),
+                    hunt_text(stop.found, L", ", 20));
+            }
+        }
+
+        // "Snock 2/5", "Felbat 0/5 (night, can breed)"... at most `max`, then "+3 more".
+        // One caught up since the stops were planned is left out.
+        auto hunt_text(const std::vector<Hunt::Found>& found, const wchar_t* between, size_t max) const -> std::wstring
+        {
+            std::wstring out;
+            size_t shown = 0, more = 0;
+            for (const auto& f : found)
+            {
+                const int count = hunt_count(f.species);
+                if (count >= g_catch_below)
+                {
+                    continue;
+                }
+                if (shown >= max)
+                {
+                    ++more;
+                    continue;
+                }
+                const auto sp = static_cast<size_t>(f.species);
+                const bool bred = sp < m_hunt_want.size() && m_hunt_want[sp] == Hunt::Want::Last;
+                out += shown++ ? between : L"";
+                out += m_hunt_species[sp].name + L" " + std::to_wstring(count) + L"/" +
+                       std::to_wstring(g_catch_below);
+                out += f.night && bred ? L" (night, can breed)" : f.night ? L" (night)" : bred ? L" (can breed)" : L"";
+            }
+            if (more > 0)
+            {
+                out += between;
+                out += L"+" + std::to_wstring(more) + L" more";
+            }
+            return out;
+        }
+
+        auto place_hunt(UClass* image_class) -> size_t
+        {
+            if (!is_layer_on(kHuntLayer) || !m_calibration)
+            {
+                return 0;
+            }
+            build_hunt_world();
+            read_hunt_bred();
+            refresh_capture_counts(world_pc());
+            refresh_hunt();
+            size_t placed = 0;
+            for (const auto& stop : m_hunt_stops)
+            {
+                const auto pos = project(stop.x, stop.y);   // NaN on the other map
+                if (pos.x != pos.x || pos.x < -2000 || pos.x > 6000 || pos.y < -2000 || pos.y > 6000)
+                {
+                    continue;
+                }
+                placed += emit_dot(image_class, pos, {stop.x, stop.y}, kHuntColor, kHuntIcon, kHuntDotPx, true,
+                                   kHuntLayer) != SIZE_MAX;
+            }
+            return placed;
+        }
+
+        // Under each stop on the big map: its rank and what to catch there. Map open only,
+        // after the overlay canvas is known to be alive. A stop planned since the map was
+        // opened has no icon until it is reopened, so a label only goes under an icon.
+        auto tick_hunt_labels() -> void
+        {
+            std::vector<uint64_t> dots;
+            if (is_layer_on(kHuntLayer) && m_calibration)
+            {
+                const size_t pooled = std::min(m_emit_cursor, m_dots.size());
+                for (size_t i = 0; i < pooled; ++i)
+                {
+                    if (m_dots[i].layer_id == kHuntLayer)
+                    {
+                        dots.push_back(track_key(m_dots[i].wx, m_dots[i].wy));
+                    }
+                }
+            }
+            for (size_t i = 0; i < Hunt::kMaxStops; ++i)
+            {
+                HuntLabel& l = m_hunt_labels[i];
+                if (l.text && (l.parent != m_layer_canvas || !slot_live(l.text, l.idx)))
+                {
+                    l = HuntLabel{};   // went with the old map
+                }
+                std::wstring text;
+                Project::Vec2 pos{std::nan(""), std::nan("")};
+                if (i < m_hunt_stops.size())
+                {
+                    const auto& stop = m_hunt_stops[i];
+                    if (std::find(dots.begin(), dots.end(), track_key(stop.x, stop.y)) != dots.end())
+                    {
+                        pos = project(stop.x, stop.y);
+                        text = hunt_text(stop.found, L"\n", 4);
+                    }
+                }
+                const bool want = !text.empty() && pos.x == pos.x && pos.y == pos.y;
+                if (want && !l.text)
+                {
+                    auto* txt_class =
+                        UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, STR("/Script/UMG.TextBlock"));
+                    if (!txt_class)
+                    {
+                        return;
+                    }
+                    FStaticConstructObjectParameters params{txt_class, m_layer_canvas};
+                    UObject* made = UObjectGlobals::StaticConstructObject(params);
+                    Engine::ParamsAddChildToCanvas add{made, nullptr};
+                    if (!made || !Engine::call(m_layer_canvas, L"AddChildToCanvas", add) || !add.ReturnValue)
+                    {
+                        return;
+                    }
+                    l.text = made;
+                    l.idx = made->GetInternalIndex();
+                    l.slot = add.ReturnValue;
+                    l.parent = m_layer_canvas;
+                    l.shown = true;   // a new widget is visible
+                    Engine::ParamsSetAutoSize aut{true};
+                    Engine::call(l.slot, L"SetAutoSize", aut);
+                    Engine::ParamsSetAlignment al{{0.5, 0.0}};
+                    Engine::call(l.slot, L"SetAlignment", al);
+                    Engine::ParamsSetTextColor tc{{1.0f, 0.88f, 0.55f, 1.0f}, 0};
+                    Engine::call(l.text, L"SetColorAndOpacity", tc);
+                    Engine::ParamsSetJustification j{1};   // centre
+                    Engine::call(l.text, L"SetJustification", j);
+                    struct
+                    {
+                        Engine::FVector2D_ Pivot{0.5, 0.0};   // shrink toward the icon
+                    } pivot;
+                    Engine::call_sized(l.text, L"SetRenderTransformPivot", pivot);
+                    Engine::ParamsSetVisibility v{Engine::Vis_HitTestInvisible};
+                    Engine::call(l.text, L"SetVisibility", v);
+                }
+                if (!l.text)
+                {
+                    continue;
+                }
+                if (want)
+                {
+                    text = L"#" + std::to_wstring(i + 1) + L"\n" + text;
+                    if (text != l.cur)
+                    {
+                        Engine::ParamsSetText st{FText(text.c_str())};
+                        Engine::call(l.text, L"SetText", st);
+                        l.cur = text;
+                    }
+                    const double scale = dot_render_scale(m_applied_zoom);
+                    Engine::ParamsSetRenderScale rs{{scale * 0.6, scale * 0.6}};
+                    Engine::call(l.text, L"SetRenderScale", rs);
+                    Engine::ParamsSetPosition at{{pos.x, pos.y + kHuntDotPx * 0.5 * scale}};
+                    Engine::call(l.slot, L"SetPosition", at);
+                }
+                if (want != l.shown)
+                {
+                    Engine::ParamsSetVisibility v{want ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
+                    Engine::call(l.text, L"SetVisibility", v);
+                    l.shown = want;
+                }
+            }
+        }
+
+        // Every 5 s once the tables are read (a map open reads them): catching the fifth of
+        // a species changes the stops without opening the map.
+        auto tick_hunt(std::chrono::steady_clock::time_point now) -> void
+        {
+            if (now < m_next_hunt || m_hunt.points.empty() ||
+                !(is_layer_on(kHuntLayer) || (m_focus.on && m_focus.layer == kHuntLayer)))
+            {
+                return;
+            }
+            m_next_hunt = now + std::chrono::seconds(5);
+            refresh_capture_counts(live_mm_pc());
+            refresh_hunt();
+        }
+
         // Enumerate every distinct species the wild spawner table can place -- the exact
         // set a player can track -- so the panel picker (#40) lists real, findable Pals
         // rather than a hardcoded guess. Reads the same DT_PalWildSpawner used by
@@ -6476,6 +6887,7 @@ inline bool g_wp_on = false;
                 else
                 {
                     ++resolved;
+                    m_pal_named.insert(internal);
                 }
                 m_pal_display[internal] = std::move(disp);
             }
@@ -7652,6 +8064,7 @@ inline bool g_wp_on = false;
             Output::send<LogLevel::Default>(STR("[Lodestone] live eggs placed={}\n"), egg_shown);
             placed += place_live_pois(image_class);
             placed += place_tracked_pal(image_class);   // track-one-Pal spawn points
+            placed += place_hunt(image_class);   // hunting grounds
             placed += place_nearest_dungeons(image_class);   // nearest cave entrances (Build 1.7)
             placed += place_nearest_schematics(image_class);   // nearest schematic puzzle towers
             placed += place_nearest_lucky(image_class);   // nearest lucky/rare wild Pal (Build B)
@@ -7738,7 +8151,7 @@ inline bool g_wp_on = false;
             // m_live_begin -- re-emitting into a still-present range trips emit_dot's
             // "layer resumed non-contiguously" guard and disables per-layer ranges pool-wide.
             for (int lid : {kEggLayer, kFastTravelLayer, kTowerLayer, kSealedLayer, kPalSpeciesLayer,
-                            kDungeonLayer, kBossDungeonLayer, kSchematicLayer, kLuckyLayer})
+                            kHuntLayer, kDungeonLayer, kBossDungeonLayer, kSchematicLayer, kLuckyLayer})
             {
                 m_layer_ranges.erase(lid);
             }
@@ -7746,6 +8159,7 @@ inline bool g_wp_on = false;
             placed += place_live_eggs(image_class);
             placed += place_live_pois(image_class);
             placed += place_tracked_pal(image_class);
+            placed += place_hunt(image_class);
             placed += place_nearest_dungeons(image_class);
             placed += place_nearest_schematics(image_class);
             placed += place_nearest_lucky(image_class);
@@ -9549,6 +9963,11 @@ inline bool g_wp_on = false;
             std::chrono::steady_clock::time_point last_seen{};
             std::chrono::steady_clock::time_point near_since{};   // missing while we are this close
             bool passed = false;           // been to the way in (Focus::passed_way_in)
+            // A hunting ground: what to catch there, as of m_hunt_version hunt_version, and
+            // whether we are close enough for "Pals: under N caught" to show next to it.
+            std::vector<Hunt::Found> hunt;
+            int hunt_version = 0;
+            bool hunt_near = false;
         };
         FocusTarget m_focus;
         bool m_focus_loaded = false;
@@ -9595,13 +10014,18 @@ inline bool g_wp_on = false;
             return !m_focus.on ||
                    (m_track_kind != TrackSpawn && !(m_focus.moves && m_focus.layer == kPalSpeciesLayer));
         }
+        // At a focused hunting ground the Pals to catch are the point of being there.
+        auto focus_allows_catch() const -> bool
+        {
+            return !m_focus.on || (m_focus.layer == kHuntLayer && m_focus.hunt_near);
+        }
         auto hud_shows(int layer) const -> bool
         {
             if (!m_focus.on)
             {
                 return is_layer_on(layer);
             }
-            return layer == kWaypointLayer ||
+            return layer == kWaypointLayer || (layer == kCatchLayer && is_layer_on(layer) && focus_allows_catch()) ||
                    (layer == kPalSpeciesLayer && is_layer_on(layer) && focus_allows_tracked());
         }
 
@@ -9779,6 +10203,20 @@ inline bool g_wp_on = false;
                     }
                 }
             }
+            else if (t.layer == kHuntLayer)
+            {
+                t.icon = kHuntIcon;
+                t.color = kHuntColor;
+                for (const auto& stop : m_hunt_stops)
+                {
+                    if (at(stop.x, stop.y))
+                    {
+                        t.z = stop.z;
+                        t.has_z = true;
+                        break;
+                    }
+                }
+            }
             else if (t.layer == kPalSpeciesLayer)
             {
                 t.name = display_name(g_track_pal) + L" spawn";
@@ -9925,6 +10363,7 @@ inline bool g_wp_on = false;
                     m_focus = std::move(t);
                 }
             }
+            tick_hunt(now);
             FocusTarget& t = m_focus;
             if (!t.on)
             {
@@ -9960,6 +10399,17 @@ inline bool g_wp_on = false;
                 focus_end(L"Got it: " + t.name);
                 return;
             }
+            if (t.layer == kHuntLayer && t.hunt_version != m_hunt_version)
+            {
+                // Worked out for this spot, not looked up: the stop itself may have moved on.
+                t.hunt_version = m_hunt_version;
+                t.hunt = Hunt::Grid(m_hunt, m_hunt_want).at(t.x, t.y);
+                if (t.hunt.empty())
+                {
+                    focus_end(L"Hunting ground: nothing you still need is likely here");
+                    return;
+                }
+            }
             if (t.layer == kPalSpeciesLayer && !t.moves && track_cleared(t.x, t.y, now))
             {
                 focus_end(t.name + L": none here");   // the tracker ruled this spot out
@@ -9980,6 +10430,10 @@ inline bool g_wp_on = false;
             auto away = [&](double x, double y, double z) {
                 return std::sqrt((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz));
             };
+            if (t.layer == kHuntLayer)
+            {
+                t.hunt_near = std::hypot(t.x - px, t.y - py) < Hunt::kRadius * 1.5;
+            }
             if (t.moves && !t.obj)
             {
                 // Back in range is a new actor: the same species close to where it was.
@@ -10293,6 +10747,10 @@ inline bool g_wp_on = false;
                     text += L"\n";
                     text += tip;
                 }
+                if (!m_focus.hunt.empty())
+                {
+                    text += L"\nWithin 300 m: " + hunt_text(m_focus.hunt, L", ", 6);
+                }
             }
             if (active && now < m_focus_msg_until)
             {
@@ -10568,6 +11026,7 @@ inline bool g_wp_on = false;
             case kSchematicLayer: return L"Schematic";
             case kLuckyLayer: return L"Lucky Pal";
             case kCatchLayer: return L"Pal to catch";
+            case kHuntLayer: return L"Hunting ground";
             default: return layer_key(id);
             }
         }
@@ -11139,7 +11598,7 @@ inline bool g_wp_on = false;
                         break;
                     }
                 }
-                if (!item || m_focus.on)
+                if (!item || (m_focus.on && !(item->layer == kCatchLayer && focus_allows_catch())))
                 {
                     hide_world_mark(m);
                     continue;
@@ -12616,6 +13075,10 @@ inline bool g_wp_on = false;
                 const FocusAim aim = focus_aim();
                 place(aim.x, aim.y, aim.way_in ? kWaypointIcon : m_focus.icon,
                       Style::srgbf(aim.way_in ? kWaypointColor : m_focus.color));
+                if (focus_allows_catch())
+                {
+                    place_live(kCatchLayer, kCatchIcon, kCatchColor);
+                }
             }
             if (m_track_kind != TrackSpawn && focus_allows_tracked())
             {
@@ -13828,6 +14291,7 @@ inline bool g_wp_on = false;
             // so a dense layer coming on (toggle or map-open) can't spike Slate.
             drain_reveals();
             tick_focus_ring();
+            tick_hunt_labels();
 
             // F5 (game-thread consume): toggle the config popup. We are past find_map, so
             // the map is open. open/cancel set m_panel_relayout -> layout_panel renders below.

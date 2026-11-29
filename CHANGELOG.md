@@ -4,7 +4,22 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.5.0 — 2026-11-29
+## 0.6.0 — 2026-11-29
+- Hunting grounds (new layer, on by default): up to 8 places on the map where the
+  most species you have caught fewer than `CatchBelow` (5) of can spawn. Each shows
+  its rank, what to catch there and your counts ("Snock 2/5"); "(night)" = only at
+  night. #1 adds the most species, #2 the most of the rest, and so on.
+- A species counts at a stop when checking every normal spawn spot within 300 m once
+  should turn up at least 0.5 of it on average. Not a promise. Bosses and dungeons
+  are left out; group size and weather are not considered.
+- Focus on a stop with F3: the text lists what to catch, and near the stop "Pals:
+  under 5 caught" still shows. It ends when nothing you need is likely there.
+- With PalBreed installed, species it says you can breed right now go last and say
+  "(can breed)". Its plan is read again at each map open.
+- The stops are planned again when the species you need change, checked every 5 s
+  after the first map open. Their icons move the next time the map is opened.
+
+## 0.5.0 — 2026-11-29 (commit b7f8cbb, DLL sha256 4ccd82ab…)
 - Focus mode (F3 replaces the old waypoint). In game, look at a marker and press F3
   (nothing near the middle of the screen: the nearest one). On the map, point at any
   icon and press F3. Press F3 again to stop.
