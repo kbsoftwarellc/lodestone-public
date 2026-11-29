@@ -4,7 +4,7 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.6.0 — 2026-11-29
+## 0.6.0 — 2026-11-29 (commit b916a9d, DLL sha256 e26e665f…)
 - Hunting grounds (new layer, on by default): up to 8 places on the map where the
   most species you have caught fewer than `CatchBelow` (5) of can spawn. Each shows
   its rank, what to catch there and your counts ("Snock 2/5"); "(night)" = only at
