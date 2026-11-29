@@ -62,7 +62,7 @@
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.3.2"
+#define LODESTONE_VERSION L"0.3.3"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -2001,7 +2001,39 @@ inline bool g_wp_on = false;
         };
         std::vector<TrackPt> m_track_pts;   // every kept spawn point (place_tracked_pal)
         std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_track_cleared;
-        bool m_track_seen = false;          // a live one is the current target
+        // What the tracked-Pal target is. A real Pal always beats a possible spawn point,
+        // however far away it is (Kenny 11-29): seen now, else seen lately, else a point.
+        enum TrackKind : int
+        {
+            TrackSpawn,
+            TrackRemembered,
+            TrackLive
+        };
+        TrackKind m_track_kind = TrackSpawn;
+        // Every real one we know of. One that leaves the scan (flown past, out of the
+        // server's sync range) is remembered where it was last seen, until it is caught or
+        // dead, we are close enough to see it is gone, or kTrackRemember runs out. `actor`
+        // is only ever compared, never dereferenced.
+        struct TrackSight
+        {
+            UObject* actor;
+            double x, y, z;
+            std::chrono::steady_clock::time_point last_seen;
+            bool live = true;
+            std::chrono::steady_clock::time_point near_since{};   // missing while we are this close
+        };
+        struct TrackHit
+        {
+            UObject* actor;
+            double x, y, z;
+        };
+        std::vector<TrackSight> m_sights;
+        std::wstring m_sight_pal;       // species m_sights belongs to
+        int32_t m_sight_count = -1;     // its capture count last time (-1 = no baseline yet)
+        std::vector<std::chrono::steady_clock::time_point> m_sight_dropped;   // see update_sights
+        std::chrono::steady_clock::time_point m_no_player_since{};
+        static constexpr auto kTrackRemember = std::chrono::minutes(3);
+        static constexpr double kTrackSameUU = 5000.0;   // back in the scan this close = the same one
         static constexpr double kTrackReachUU = 5000.0;      // 50 m: "you got there"
         static constexpr double kTrackOccupiedUU = 15000.0;  // a live one this close keeps the point
         static constexpr auto kTrackForget = std::chrono::minutes(10);
@@ -4943,19 +4975,17 @@ inline bool g_wp_on = false;
         // fewer than CatchBelow times. Same actor list as the lucky scan. Skipped: anything
         // with an owner (party, base workers, other players' Pals), non-Pals (humans, the
         // players themselves), and Pals the game marks uncapturable or dead.
-        // The nearest WILD, living Pal of the tracked species in the scanned character list
-        // (same reads as nearest_uncaught_among below).
-        auto nearest_tracked_among(const std::vector<UObject*>& chars, double px, double py, double& out_wx,
-                                   double& out_wy, double& out_wz, double& out_dist) -> bool
+        // Every WILD, living Pal of the tracked species in the scanned character list (same
+        // reads as nearest_uncaught_among below). `gone` gets the ones that are dead or owned.
+        auto gather_tracked(const std::vector<UObject*>& chars, std::vector<TrackHit>& live,
+                            std::vector<UObject*>& gone) -> void
         {
             const SaveParamOffsets& off = save_param_offsets();
             if (off.character_id < 0 || g_track_pal.empty())
             {
-                return false;
+                return;
             }
             const std::wstring want = Collected::species_key(g_track_pal);
-            bool have = false;
-            double best = 0.0;
             for (auto* c : chars)
             {
                 if (!c || c == m_local_pawn)
@@ -4973,7 +5003,7 @@ inline bool g_wp_on = false;
                     continue;
                 }
                 const auto* save = (*indiv)->GetValuePtrByPropertyNameInChain<uint8_t>(STR("SaveParameter"));
-                if (!save || !is_wild(*indiv))
+                if (!save)
                 {
                     continue;
                 }
@@ -4983,8 +5013,9 @@ inline bool g_wp_on = false;
                     continue;
                 }
                 Engine::ParamsIsRarePal dead{};
-                if (Engine::call(*indiv, L"IsDead", dead) && dead.ReturnValue)
+                if (!is_wild(*indiv) || (Engine::call(*indiv, L"IsDead", dead) && dead.ReturnValue))
                 {
+                    gone.push_back(c);
                     continue;
                 }
                 double wx = 0, wy = 0, wz = 0;
@@ -4992,21 +5023,8 @@ inline bool g_wp_on = false;
                 {
                     continue;
                 }
-                const double d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py);
-                if (!have || d2 < best)
-                {
-                    have = true;
-                    best = d2;
-                    out_wx = wx;
-                    out_wy = wy;
-                    out_wz = wz;
-                }
+                live.push_back({c, wx, wy, wz});
             }
-            if (have)
-            {
-                out_dist = std::sqrt(best);
-            }
-            return have;
         }
 
         auto nearest_uncaught_among(const std::vector<UObject*>& chars, UObject* ctx, double px, double py,
@@ -5280,6 +5298,178 @@ inline bool g_wp_on = false;
             }
         }
 
+        // Fold one Pal list into m_sights: match what is live, remember what dropped out,
+        // forget what is gone. `walk_at` = when that list's walk started.
+        auto update_sights(const std::vector<TrackHit>& live, const std::vector<UObject*>& gone, double px,
+                           double py, double pz, std::chrono::steady_clock::time_point walk_at,
+                           std::chrono::steady_clock::time_point now) -> void
+        {
+            if (m_sight_pal != g_track_pal)
+            {
+                m_sight_pal = g_track_pal;
+                m_sights.clear();
+                m_sight_dropped.clear();
+                m_sight_count = -1;
+            }
+            // Dead or owned now: forget it at once.
+            std::erase_if(m_sights, [&](const TrackSight& t) {
+                if (std::find(gone.begin(), gone.end(), t.actor) == gone.end())
+                {
+                    return false;
+                }
+                m_sight_dropped.push_back(now);
+                return true;
+            });
+
+            for (auto& t : m_sights)
+            {
+                t.live = false;
+            }
+            // Same actor first, for ALL of them, so a neighbour cannot take its entry.
+            std::vector<const TrackHit*> fresh;
+            auto refresh = [&](TrackSight& t, const TrackHit& h) {
+                t = TrackSight{h.actor, h.x, h.y, h.z, now};
+            };
+            for (const auto& h : live)
+            {
+                auto it = std::find_if(m_sights.begin(), m_sights.end(),
+                                       [&](const TrackSight& t) { return !t.live && t.actor == h.actor; });
+                if (it != m_sights.end())
+                {
+                    refresh(*it, h);
+                }
+                else
+                {
+                    fresh.push_back(&h);
+                }
+            }
+            // A Pal that comes back into sync range is a NEW actor: take over the nearest
+            // remembered entry close by, else it is a new sighting.
+            for (const TrackHit* h : fresh)
+            {
+                TrackSight* same = nullptr;
+                double best = kTrackSameUU;
+                for (auto& t : m_sights)
+                {
+                    const double d = std::hypot(t.x - h->x, t.y - h->y);
+                    if (!t.live && d < best)
+                    {
+                        same = &t;
+                        best = d;
+                    }
+                }
+                if (same)
+                {
+                    refresh(*same, *h);
+                    continue;
+                }
+                m_sights.push_back(TrackSight{h->actor, h->x, h->y, h->z, now});
+                log_spotted(*h, px, py, now);
+            }
+
+            // Caught: the actor just vanishes, possibly from farther off than the check
+            // below can see. The capture count says so (read every 5 s at most). One that
+            // was already dropped in the last 15 s accounts for a catch; otherwise it was the
+            // one that left the scan last, if that was recent.
+            refresh_capture_counts(live_mm_pc());
+            std::erase_if(m_sight_dropped, [&](const auto& t) { return now - t > std::chrono::seconds(15); });
+            if (m_capture_ok)
+            {
+                const auto cit = m_capture_count.find(Collected::species_key(g_track_pal));
+                const int32_t count = cit == m_capture_count.end() ? 0 : cit->second;
+                for (int32_t k = m_sight_count; m_sight_count >= 0 && k < count; ++k)
+                {
+                    if (!m_sight_dropped.empty())
+                    {
+                        m_sight_dropped.pop_back();
+                        continue;
+                    }
+                    auto last = m_sights.end();
+                    for (auto it = m_sights.begin(); it != m_sights.end(); ++it)
+                    {
+                        if (!it->live && now - it->last_seen < std::chrono::seconds(30) &&
+                            (last == m_sights.end() || it->last_seen > last->last_seen))
+                        {
+                            last = it;
+                        }
+                    }
+                    if (last == m_sights.end())
+                    {
+                        break;
+                    }
+                    m_sights.erase(last);
+                    Output::send<LogLevel::Default>(STR("[Lodestone] tracked Pal '{}': caught, forgotten\n"),
+                                                    g_track_pal.c_str());
+                }
+                m_sight_count = count;
+            }
+
+            // Missing while we are right there (height counts: from high above it may not be
+            // synced), in a walk started after the settle time: gone. Else keep it until it
+            // times out.
+            for (auto it = m_sights.begin(); it != m_sights.end();)
+            {
+                if (it->live)
+                {
+                    ++it;
+                    continue;
+                }
+                const double dx = it->x - px, dy = it->y - py, dz = it->z - pz;
+                const bool close = dx * dx + dy * dy + dz * dz <= kTrackReachUU * kTrackReachUU;
+                if (!close)
+                {
+                    it->near_since = {};
+                }
+                else if (it->near_since == std::chrono::steady_clock::time_point{})
+                {
+                    it->near_since = now;
+                }
+                const bool checked = close && walk_at >= it->near_since + kTrackSettle;
+                if (checked)
+                {
+                    m_sight_dropped.push_back(now);
+                    Output::send<LogLevel::Default>(
+                        STR("[Lodestone] tracked Pal '{}': not where it was last seen, forgotten\n"),
+                        g_track_pal.c_str());
+                }
+                it = (checked || now - it->last_seen > kTrackRemember) ? m_sights.erase(it) : it + 1;
+            }
+        }
+
+        // One line per new sighting. A point hidden here moments ago = kTrackSettle may be
+        // too short.
+        auto log_spotted(const TrackHit& h, double px, double py, std::chrono::steady_clock::time_point now) -> void
+        {
+            const double dist = std::hypot(h.x - px, h.y - py) / 100.0;
+            long long hid_ms = -1;
+            for (const auto& t : m_track_pts)
+            {
+                const auto cit = m_track_cleared.find(track_key(t.x, t.y));
+                if (cit == m_track_cleared.end() || std::hypot(h.x - t.x, h.y - t.y) >= kTrackOccupiedUU)
+                {
+                    continue;
+                }
+                const long long ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - cit->second).count();
+                if (hid_ms < 0 || ms < hid_ms)
+                {
+                    hid_ms = ms;
+                }
+            }
+            if (hid_ms >= 0 && hid_ms < 30000)
+            {
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone] tracked Pal '{}' SPOTTED live, {:.0f}m away -- a point there "
+                        "was hidden {} ms ago (too soon?)\n"),
+                    g_track_pal.c_str(), dist, hid_ms);
+            }
+            else
+            {
+                Output::send<LogLevel::Default>(STR("[Lodestone] tracked Pal '{}' SPOTTED live, {:.0f}m away\n"),
+                                                g_track_pal.c_str(), dist);
+            }
+        }
+
         // Which tracked-Pal points we are standing at, and since when. Runs on every pass of
         // refresh_live_nearest (not just when a Pal list lands), so the settle time counts
         // from arrival; once it is up, asks the update thread for a walk right away.
@@ -5356,8 +5546,19 @@ inline bool g_wp_on = false;
                 // array looking for one. Ask again at the old 2 s pace, not twice a second.
                 m_next_live_scan = now + std::chrono::milliseconds(2000);
                 m_live_player_ok.store(false);
+                // Gone for a while = another world may be next. A short gap (a respawn, a
+                // pawn swap) keeps what we remember.
+                if (m_no_player_since == std::chrono::steady_clock::time_point{})
+                {
+                    m_no_player_since = now;
+                }
+                else if (now - m_no_player_since > std::chrono::seconds(10))
+                {
+                    m_sights.clear();
+                }
                 return;
             }
+            m_no_player_since = {};
             m_live_player_ok.store(true);
             track_reach_tick(px, py, now);
 
@@ -5487,14 +5688,18 @@ inline bool g_wp_on = false;
                     }
                     m_live_nearest[kCatchLayer] = cn;
                 }
-                // Track-one-Pal, live: a real one beats every marker; reached markers with
-                // none there are hidden for kTrackForget and the next nearest takes over.
+                // Track-one-Pal, live: a real one, seen now or lately, beats every spawn point
+                // at any distance; reached points with none there are hidden for kTrackForget
+                // and the next nearest takes over.
                 {
                     LiveNearest tn{};
+                    TrackKind target = TrackSpawn;
                     if (!g_track_pal.empty() && is_layer_on(kPalSpeciesLayer))
                     {
-                        double lx = 0, ly = 0, lz = 0, ld = 0;
-                        const bool seen = nearest_tracked_among(objs, px, py, lx, ly, lz, ld);
+                        std::vector<TrackHit> live;
+                        std::vector<UObject*> gone;
+                        gather_tracked(objs, live, gone);
+                        update_sights(live, gone, px, py, pz, pal_walk_at, now);
                         size_t newly = 0;
                         for (const auto& t : m_track_pts)
                         {
@@ -5504,7 +5709,9 @@ inline bool g_wp_on = false;
                             {
                                 continue;   // not here, or this walk is too early to say "none"
                             }
-                            if (seen && std::hypot(lx - t.x, ly - t.y) < kTrackOccupiedUU)
+                            if (std::any_of(live.begin(), live.end(), [&](const TrackHit& h) {
+                                    return std::hypot(h.x - t.x, h.y - t.y) < kTrackOccupiedUU;
+                                }))
                             {
                                 continue;   // one is right here: keep the point
                             }
@@ -5521,57 +5728,34 @@ inline bool g_wp_on = false;
                                     "hidden for 10 min ({} hidden)\n"),
                                 g_track_pal.c_str(), newly, m_track_cleared.size());
                         }
-                        if (newly || seen != m_track_seen)
+                        // Nearest live one; none live, the nearest remembered one.
+                        const TrackSight* pick = nullptr;
+                        double pick_d = 0.0;
+                        for (const auto& t : m_sights)
+                        {
+                            const double d = std::hypot(t.x - px, t.y - py);
+                            if (!pick || (t.live != pick->live ? t.live : d < pick_d))
+                            {
+                                pick = &t;
+                                pick_d = d;
+                            }
+                        }
+                        if (pick)
+                        {
+                            target = pick->live ? TrackLive : TrackRemembered;
+                            tn.valid = true;
+                            tn.wx = pick->x;
+                            tn.wy = pick->y;
+                            tn.wz = pick->z;
+                            tn.has_z = true;
+                            tn.dist = pick_d;
+                        }
+                        if (newly || target != m_track_kind)
                         {
                             m_next_compass_recompute = {};   // show the new target now, not in up to 1 s
                         }
-                        if (seen)
+                        if (!pick)
                         {
-                            tn.valid = true;
-                            tn.wx = lx;
-                            tn.wy = ly;
-                            tn.wz = lz;
-                            tn.has_z = true;
-                            tn.dist = ld;
-                            if (!m_track_seen)
-                            {
-                                // A point hidden here moments ago = kTrackSettle is too short.
-                                long long hid_ms = -1;
-                                for (const auto& t : m_track_pts)
-                                {
-                                    const auto cit = m_track_cleared.find(track_key(t.x, t.y));
-                                    if (cit == m_track_cleared.end() ||
-                                        std::hypot(lx - t.x, ly - t.y) >= kTrackOccupiedUU)
-                                    {
-                                        continue;
-                                    }
-                                    const long long ms =
-                                        std::chrono::duration_cast<std::chrono::milliseconds>(now - cit->second)
-                                            .count();
-                                    if (hid_ms < 0 || ms < hid_ms)
-                                    {
-                                        hid_ms = ms;
-                                    }
-                                }
-                                if (hid_ms >= 0 && hid_ms < 30000)
-                                {
-                                    Output::send<LogLevel::Default>(
-                                        STR("[Lodestone] tracked Pal '{}' SPOTTED live, {:.0f}m away -- a point there "
-                                            "was hidden {} ms ago (too soon?)\n"),
-                                        g_track_pal.c_str(), ld / 100.0, hid_ms);
-                                }
-                                else
-                                {
-                                    Output::send<LogLevel::Default>(
-                                        STR("[Lodestone] tracked Pal '{}' SPOTTED live, {:.0f}m away\n"),
-                                        g_track_pal.c_str(), ld / 100.0);
-                                }
-                            }
-                            m_track_seen = true;
-                        }
-                        else
-                        {
-                            m_track_seen = false;
                             double best = 0.0;
                             for (const auto& t : m_track_pts)
                             {
@@ -5597,6 +5781,7 @@ inline bool g_wp_on = false;
                         }
                     }
                     m_live_nearest[kPalSpeciesLayer] = tn;
+                    m_track_kind = target;
                 }
                 // Lucky: the range-alert latch (fires once per approach).
                 const bool in_range = ln.valid && ln.dist < kLuckyRangeUU;
@@ -5793,6 +5978,18 @@ inline bool g_wp_on = false;
                              kPalSpeciesLayer) != SIZE_MAX)
                 {
                     ++shown;
+                }
+            }
+            if (m_sight_pal == g_track_pal)
+            {
+                for (const auto& t : m_sights)
+                {
+                    const auto pos = project(t.x, t.y);
+                    if (pos.x != pos.x || pos.x < -2000 || pos.x > 6000 || pos.y < -2000 || pos.y > 6000)
+                    {
+                        continue;
+                    }
+                    emit_dot(image_class, pos, {t.x, t.y}, kPalColor, pal_icon, kPoiDotPx, true, kPalSpeciesLayer);
                 }
             }
             const wchar_t* when = (any_time || (any_day && any_night)) ? STR("any time")
@@ -6531,6 +6728,10 @@ inline bool g_wp_on = false;
                 return;
             }
             compute_nearest(px, py);
+            if (m_track_kind != TrackSpawn)
+            {
+                overlay_tracked_pal(px, py);   // a real one, not the nearest spawn-point dot
+            }
             if (g_debug)
             {
                 Output::send<LogLevel::Default>(STR("[Lodestone] player at world ({:.0f}, {:.0f}, {:.0f})\n"), px,
@@ -6615,6 +6816,36 @@ inline bool g_wp_on = false;
                 m_nearest[d.layer_id] = nn;
             }
             m_have_player = true;
+        }
+
+        // Put the live tracker's target (see TrackKind) in m_nearest, over the nearest
+        // spawn-point dot compute_nearest found.
+        auto overlay_tracked_pal(double px, double py) -> void
+        {
+            const auto it = m_live_nearest.find(kPalSpeciesLayer);
+            if (it == m_live_nearest.end())
+            {
+                return;   // not scanned yet: keep the pool's pick
+            }
+            const LiveNearest& t = it->second;
+            if (!t.valid || !is_layer_on(kPalSpeciesLayer))
+            {
+                m_nearest.erase(kPalSpeciesLayer);
+                return;
+            }
+            double deg = 0.0;   // canvas-space bearing, as in compute_nearest
+            if (m_calibration)
+            {
+                const auto pc = m_calibration->transform.apply(px, py);
+                const auto q = m_calibration->transform.apply(t.wx, t.wy);
+                deg = std::atan2(q.x - pc.x, -(q.y - pc.y)) * 180.0 / 3.14159265358979323846;
+                if (deg < 0.0)
+                {
+                    deg += 360.0;
+                }
+            }
+            m_nearest[kPalSpeciesLayer] = Nearest{std::hypot(t.wx - px, t.wy - py), deg,  t.wx,     t.wy,
+                                                  track_pal_icon(),                 kPalColor, t.wz, t.has_z};
         }
 
         static auto compass_8(double deg) -> const wchar_t*
@@ -9054,7 +9285,8 @@ inline bool g_wp_on = false;
                 }
                 const double dx = n ? n->wx - px : 0.0, dy = n ? n->wy - py : 0.0;
                 const double hdist = std::sqrt(dx * dx + dy * dy);
-                if (!n || hdist > g_world_marker_range * 100.0)
+                const bool real = i == 0 && m_track_kind != TrackSpawn;   // shown at any distance
+                if (!n || (!real && hdist > g_world_marker_range * 100.0))
                 {
                     hide_world_mark(m);
                     continue;
@@ -9100,9 +9332,9 @@ inline bool g_wp_on = false;
                     const double dz = n->wz - pz;
                     const double d3 = std::sqrt(hdist * hdist + dz * dz) / 100.0;
                     std::wstring text = (i == 0) ? display_name(g_track_pal) : std::wstring(L"Effigy");
-                    if (i == 0 && !m_track_seen)
+                    if (i == 0 && m_track_kind != TrackLive)
                     {
-                        text += L" spawn";
+                        text += m_track_kind == TrackRemembered ? L" last seen" : L" spawn";
                     }
                     wchar_t buf[32];
                     std::swprintf(buf, std::size(buf), L"  %.0fm", d3);
@@ -10567,6 +10799,10 @@ inline bool g_wp_on = false;
                 {
                     continue;   // backing: a note's pin disc; the minimap's dark disc replaces it
                 }
+                if (d.layer_id == kPalSpeciesLayer && m_track_kind != TrackSpawn)
+                {
+                    continue;   // a real one is known: drawn below instead of the spawn points
+                }
                 // Eggs/dungeons/lucky spawn/despawn/stream as you walk, so their POOL
                 // entry (a map-open snapshot) goes stale on the minimap exactly as it did
                 // on the compass. Skip the stale copy -- drawn LIVE from m_live_nearest
@@ -10601,6 +10837,10 @@ inline bool g_wp_on = false;
             place_live(kSchematicLayer, kSchematicIcon, kSchematicColor);
             place_live(kLuckyLayer, kLuckyIcon, kLuckyColor);
             place_live(kCatchLayer, kCatchIcon, kCatchColor);
+            if (m_track_kind != TrackSpawn)
+            {
+                place_live(kPalSpeciesLayer, track_pal_icon(), kPalColor);
+            }
             // DIAG: is the vanishing a PLACEMENT problem (cursor==0) or a RENDER/visibility
             // one (cursor>0 but nothing on screen)? Log the placed count + the geometry so
             // one relaunch settles it.
@@ -10868,22 +11108,7 @@ inline bool g_wp_on = false;
                 }
                 // Tracked Pal: the live tracker's pick (a real one, else the nearest spawn
                 // point not yet checked) replaces the map-open pool's nearest dot.
-                {
-                    auto it = m_live_nearest.find(kPalSpeciesLayer);
-                    if (it != m_live_nearest.end())
-                    {
-                        if (it->second.valid && is_layer_on(kPalSpeciesLayer))
-                        {
-                            m_nearest[kPalSpeciesLayer] = Nearest{it->second.dist, 0.0,          it->second.wx,
-                                                                  it->second.wy,   track_pal_icon(), kPalColor,
-                                                                  it->second.wz,   it->second.has_z};
-                        }
-                        else
-                        {
-                            m_nearest.erase(kPalSpeciesLayer);
-                        }
-                    }
-                }
+                overlay_tracked_pal(px, py);
                 // Sticky user waypoint (F3): one fixed world point the compass locks onto
                 // until cleared. Distance is recomputed here each 1 Hz from the live player
                 // position, so it counts DOWN as you walk and stays on the chosen point past
@@ -11043,7 +11268,11 @@ inline bool g_wp_on = false;
                 {
                     return;
                 }
-                std::sort(z.begin(), z.end(), [&](size_t a, size_t b) { return places[a].dist < places[b].dist; });
+                // Nearest first, but a real tracked Pal is never the one left out.
+                auto real = [&](size_t i) { return places[i].layer == kPalSpeciesLayer && m_track_kind != TrackSpawn; };
+                std::sort(z.begin(), z.end(), [&](size_t a, size_t b) {
+                    return real(a) != real(b) ? real(a) : places[a].dist < places[b].dist;
+                });
                 for (size_t i = max; i < z.size(); ++i)
                 {
                     places[z[i]].skip = true;
