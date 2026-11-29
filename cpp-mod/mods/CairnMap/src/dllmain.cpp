@@ -62,11 +62,12 @@
 #include "cairn_world_items.hpp"
 #include "cairn_spawn_tell.hpp"
 #include "cairn_offscreen.hpp"
+#include "cairn_focus.hpp"
 
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.4.5"
+#define LODESTONE_VERSION L"0.5.0"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -279,12 +280,12 @@ inline double g_menu_btn_size = 40.0;
 inline double g_menu_btn_x = 0.0;
 inline double g_menu_btn_y = 0.0;
 
-// User waypoint (F3): one sticky "go here" target. The compass locks onto this fixed
-// world point until cleared, counting the distance down as you walk -- unlike the passive
-// compass it stays on the CHOSEN point past closer nodes. Persisted so a marked destination
-// survives a relaunch.
+// The focused target (F3, see FocusTarget), saved so it survives a relaunch. Only one
+// that stays put: a Pal will not be there tomorrow. Z 1e9 = height not known.
 inline double g_wp_x = 0.0;
 inline double g_wp_y = 0.0;
+inline double g_wp_z = 1.0e9;
+inline double g_wp_layer = 1009.0;   // its layer id (1009 = a bare point, kWaypointLayer)
 inline bool g_wp_on = false;
 
     // On-screen marker sizes, before DotScale. Sized for icons, not for the plain
@@ -1999,9 +2000,9 @@ inline bool g_wp_on = false;
         std::chrono::steady_clock::time_point m_next_compass_recompute{};  // nearest-per-layer throttle
         std::chrono::steady_clock::time_point m_next_compass_dbg{};        // rate-limit the why-empty log
         std::atomic<bool> m_compass_toggle_req{false};   // F7
-        std::atomic<bool> m_census_req{false};           // F4 -- spawner-table census (dev)
+        std::atomic<bool> m_f4_req{false};               // F4 -- save the way in (no focus + Debug=1: census)
         std::atomic<bool> m_menu_toggle_req{false};      // F5 -- toggle the config popup (map-only)
-        std::atomic<bool> m_waypoint_req{false};         // F3 -- set/clear the sticky waypoint
+        std::atomic<bool> m_focus_req{false};            // F3 -- focus on what you point at / stop
 
         // P2: the nearest node of each layer to the player, recomputed per map open.
         // Keyed by layer id (kLayers index, or the 1000+ ids of the extra layers).
@@ -2454,6 +2455,8 @@ inline bool g_wp_on = false;
             num(L"MenuButtonY", g_menu_btn_y, 0.0, 2000.0);
             num(L"WaypointX", g_wp_x, -1.0e7, 1.0e7);
             num(L"WaypointY", g_wp_y, -1.0e7, 1.0e7);
+            num(L"WaypointZ", g_wp_z, -1.0e7, 1.0e9);
+            num(L"WaypointLayer", g_wp_layer, 0.0, 2000.0);
             if (auto it = saved.find(L"WaypointOn"); it != saved.end())
             {
                 g_wp_on = it->second;
@@ -2751,11 +2754,13 @@ inline bool g_wp_on = false;
             f << L"# ring around the middle of the screen with an arrow toward them (0 = none, up to 16).\n";
             f << L"WorldArrowMax=" << g_world_arrow_max << L"\n";
             f << L"#\n";
-            f << L"# Waypoint (F3): a sticky 'go here' target on the compass. On=1 when set;\n";
-            f << L"# X/Y are its world coordinates. F3 sets it to the nearest marker, or clears it.\n";
+            f << L"# The focused target (F3). On=1 when there is one; X/Y/Z are world coordinates\n";
+            f << L"# (Z 1000000000 = height not known) and Layer is the kind of thing it is.\n";
             f << L"WaypointOn=" << (g_wp_on ? 1 : 0) << L"\n";
-            f << L"WaypointX=" << g_wp_x << L"\n";
-            f << L"WaypointY=" << g_wp_y << L"\n";
+            f << L"WaypointX=" << std::llround(g_wp_x) << L"\n";   // a double would round to 6 digits
+            f << L"WaypointY=" << std::llround(g_wp_y) << L"\n";
+            f << L"WaypointZ=" << std::llround(g_wp_z) << L"\n";
+            f << L"WaypointLayer=" << std::llround(g_wp_layer) << L"\n";
             f << L"#\n";
             f << L"# Layer toggles.\n";
             for (int i = 0; i < static_cast<int>(std::size(Data::kLayers)); ++i)
@@ -3344,23 +3349,18 @@ inline bool g_wp_on = false;
                 // (Kenny). F6 is free and keeps the minimap keys grouped (F6-F10).
                 register_keydown_event(Input::Key::F7, no_mods,
                                        [this]() { m_compass_toggle_req.store(true); });  // compass strip
-                // F4: one-shot census of the spawner DataTables (Pal species + NPC
-                // placements). Dev instrument -- logs to UE4SS.log, draws nothing, so the
-                // key is only bound with Debug=1 (settings are already loaded: see
-                // seed_layer_defaults above).
-                if (g_debug)
-                {
-                    register_keydown_event(Input::Key::F4, no_mods,
-                                           [this]() { m_census_req.store(true); });
-                }
+                // F4: save where you stand as the way in to the focused target (again in the
+                // same spot: remove it). With no focus and Debug=1 it is the old dev census.
+                register_keydown_event(Input::Key::F4, no_mods,
+                                       [this]() { m_f4_req.store(true); });
                 // F5: toggle the config popup while the world map is open. Input thread --
                 // only touch the atomic; the game thread acts on it (see tick_map).
                 register_keydown_event(Input::Key::F5, no_mods,
                                        [this]() { m_menu_toggle_req.store(true); });
-                // F3: set the sticky waypoint to the nearest thing on the compass, or clear
-                // it if one is already set. Input thread -- only touch the atomic.
+                // F3: focus on what you look at (or the map icon under the mouse), or stop.
+                // Input thread -- only touch the atomic.
                 register_keydown_event(Input::Key::F3, no_mods,
-                                       [this]() { m_waypoint_req.store(true); });
+                                       [this]() { m_focus_req.store(true); });
             }
 
             // Icons must be loaded on the GAME thread, and none of the mod hooks
@@ -9517,7 +9517,8 @@ inline bool g_wp_on = false;
             return 0.5 - 0.5 * std::cos(static_cast<double>(ms % 1000) / 1000.0 * 2.0 * OffScreen::kPi);
         }
         size_t m_wm_arrows = 0;   // markers on the ring right now
-        WorldMark m_wm[1 + kWorldItemSlots];
+        static constexpr int kFocusSlot = 1 + kWorldItemSlots;
+        WorldMark m_wm[kFocusSlot + 1];
         std::vector<WorldItems::Item> m_world_items;   // what the item slots show
         std::chrono::steady_clock::time_point m_next_world_items{};
         std::chrono::steady_clock::time_point m_next_world_items_log{};
@@ -9525,8 +9526,862 @@ inline bool g_wp_on = false;
         UObject* m_wll = nullptr;   // Default__WidgetLayoutLibrary
         int m_wll_ok = -1;          // -1 unchecked, 0 layout mismatch (never call), 1 ok
 
+        // ---- Focus mode (F3). One target: everything else leaves the compass, the minimap
+        // and the screen (the big map keeps its icons), except a REAL tracked Pal, which
+        // always beats a place (Kenny 11-29). Game thread, or the fallback driver under the
+        // state lock, like the rest of the HUD.
+        struct FocusTarget
+        {
+            bool on = false;
+            int layer = 0;
+            double x = 0.0, y = 0.0, z = 0.0;
+            bool has_z = false;
+            const wchar_t* icon = nullptr;
+            Engine::FLinearColor_ color{1.0f, 1.0f, 1.0f, 1.0f};
+            std::wstring name;
+            int effigy = -1, note = -1;    // index in kEffigies / kNotes: done once collected
+            // A live actor (a Pal, an egg): followed while it is loaded, remembered where it
+            // was last seen when it is not. obj is only touched after slot_live.
+            bool moves = false;
+            UObject* obj = nullptr;
+            int32_t idx = -1;
+            std::wstring species;          // species_key, Pals only
+            std::chrono::steady_clock::time_point last_seen{};
+            std::chrono::steady_clock::time_point near_since{};   // missing while we are this close
+            bool passed = false;           // been to the way in (Focus::passed_way_in)
+        };
+        FocusTarget m_focus;
+        bool m_focus_loaded = false;
+        std::vector<Focus::WayIn> m_ways_in;
+        std::chrono::steady_clock::time_point m_next_focus{};
+        std::wstring m_focus_msg;          // shown for a few seconds, focused or not
+        std::chrono::steady_clock::time_point m_focus_msg_until{};
+        UObject* m_focus_label = nullptr;  // a child of m_wm_canvas
+        UObject* m_focus_label_slot = nullptr;
+        std::wstring m_focus_text;
+        bool m_focus_label_shown = false;
+        std::chrono::steady_clock::time_point m_next_focus_text{};
+        UObject* m_focus_ring = nullptr;   // marks it on the big map; a child of m_layer_canvas
+        int32_t m_focus_ring_idx = -1;
+        UObject* m_focus_ring_slot = nullptr;
+        UObject* m_focus_ring_parent = nullptr;   // only compared
+        bool m_focus_ring_shown = false;
+        int m_mouse_ok = -1;               // -1 unchecked, 0 layout mismatch (never call), 1 ok
+        static constexpr auto kFocusGone = std::chrono::seconds(4);
+
+        // Where the focus points right now: the way in until you have been there.
+        struct FocusAim
+        {
+            double x, y, z;
+            bool has_z, way_in;
+        };
+        auto focus_way_in() const -> const Focus::WayIn*
+        {
+            return m_focus.on && !m_focus.moves ? Focus::find_way_in(m_ways_in, m_focus.x, m_focus.y) : nullptr;
+        }
+        auto focus_aim() const -> FocusAim
+        {
+            const Focus::WayIn* w = focus_way_in();
+            if (w && !m_focus.passed)
+            {
+                return {w->x, w->y, w->z, true, true};
+            }
+            return {m_focus.x, m_focus.y, m_focus.z, m_focus.has_z, false};
+        }
+        // May the tracked Pal's own marker show? Not over a focused Pal of that layer: that
+        // is usually the same one, drawn twice.
+        auto focus_allows_tracked() const -> bool
+        {
+            return !m_focus.on ||
+                   (m_track_kind != TrackSpawn && !(m_focus.moves && m_focus.layer == kPalSpeciesLayer));
+        }
+        auto hud_shows(int layer) const -> bool
+        {
+            if (!m_focus.on)
+            {
+                return is_layer_on(layer);
+            }
+            return layer == kWaypointLayer ||
+                   (layer == kPalSpeciesLayer && is_layer_on(layer) && focus_allows_tracked());
+        }
+
+        auto focus_say(std::wstring text) -> void
+        {
+            Output::send<LogLevel::Default>(STR("[Lodestone] focus: {}\n"), text);
+            m_focus_msg = std::move(text);
+            m_focus_msg_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            m_next_focus_text = {};
+        }
+
+        auto ways_in_path() const -> std::wstring
+        {
+            const std::wstring p = settings_path();
+            const auto slash = p.find_last_of(L"\\/");
+            return slash == std::wstring::npos ? std::wstring{} : p.substr(0, slash + 1) + L"ways_in.txt";
+        }
+
+        // Is this Pal still something to go to? Alive = wild and living; Gone = dead or
+        // owned; Unknown = could not be read. `species` is filled in unless Unknown.
+        enum class PalState
+        {
+            Unknown,
+            Gone,
+            Alive
+        };
+        auto pal_state(UObject* c, std::wstring& id) -> PalState
+        {
+            const SaveParamOffsets& off = save_param_offsets();
+            if (off.character_id < 0)
+            {
+                return PalState::Unknown;
+            }
+            auto** comp = c->GetValuePtrByPropertyNameInChain<UObject*>(STR("CharacterParameterComponent"));
+            if (!comp || !*comp)
+            {
+                return PalState::Unknown;
+            }
+            auto** indiv = (*comp)->GetValuePtrByPropertyNameInChain<UObject*>(STR("IndividualParameter"));
+            if (!indiv || !*indiv)
+            {
+                return PalState::Unknown;
+            }
+            const auto* save = (*indiv)->GetValuePtrByPropertyNameInChain<uint8_t>(STR("SaveParameter"));
+            if (!save)
+            {
+                return PalState::Unknown;
+            }
+            id = reinterpret_cast<const FName*>(save + off.character_id)->ToString();
+            Engine::ParamsIsRarePal dead{};
+            const bool gone = !is_wild(*indiv) || (Engine::call(*indiv, L"IsDead", dead) && dead.ReturnValue);
+            return gone ? PalState::Gone : PalState::Alive;
+        }
+        static auto is_pal_layer(int layer) -> bool
+        {
+            return layer == kPalSpeciesLayer || layer == kCatchLayer || layer == kLuckyLayer;
+        }
+
+        // The loaded actor of t's layer (and species, when known) nearest to t, within
+        // `reach`. Fills obj, idx, position.
+        auto focus_find_actor(FocusTarget& t, double reach) -> bool
+        {
+            std::vector<LiveCand> cands;
+            if (t.layer == kPalSpeciesLayer)
+            {
+                // Sightings keep no object-array slot; the Pal list they came from does.
+                std::vector<UObject*> seen;
+                for (const auto& sight : m_sights)
+                {
+                    if (sight.live)
+                    {
+                        seen.push_back(sight.actor);
+                    }
+                }
+                std::lock_guard<std::mutex> lock(m_live_mx);
+                for (const auto& c : m_live_cands[kLivePal])
+                {
+                    if (std::find(seen.begin(), seen.end(), c.obj) != seen.end())
+                    {
+                        cands.push_back(c);
+                    }
+                }
+            }
+            else if (const auto it = m_live_items.find(t.layer); it != m_live_items.end())
+            {
+                cands = it->second;
+            }
+            double best = reach;
+            bool found = false;
+            const double tx = t.x, ty = t.y;
+            for (const auto& c : cands)
+            {
+                double x = 0, y = 0, z = 0;
+                if (!slot_live(c.obj, c.idx) || !Engine::actor_location(c.obj, x, y, z) || (x == 0.0 && y == 0.0))
+                {
+                    continue;
+                }
+                const double d = std::hypot(x - tx, y - ty);
+                if (d > best)
+                {
+                    continue;
+                }
+                if (is_pal_layer(t.layer))
+                {
+                    std::wstring id;
+                    if (pal_state(c.obj, id) != PalState::Alive ||
+                        (!t.species.empty() && Collected::species_key(id) != t.species))
+                    {
+                        continue;
+                    }
+                }
+                best = d;
+                found = true;
+                t.obj = c.obj;
+                t.idx = c.idx;
+                t.x = x;
+                t.y = y;
+                t.z = z;
+                t.has_z = true;
+            }
+            return found;
+        }
+
+        // Name, icon and height of something that stays put, from its position. The HUD
+        // only passes on what it draws, which is not always the height or the type.
+        auto focus_details(FocusTarget& t) -> void
+        {
+            auto at = [&](double x, double y) { return std::abs(x - t.x) < 2.0 && std::abs(y - t.y) < 2.0; };
+            auto height = [&](int32_t z) {
+                t.has_z = z != INT32_MIN;
+                t.z = t.has_z ? z : 0.0;
+            };
+            if (t.layer == kEffigyLayer)
+            {
+                for (size_t i = 0; i < std::size(Data::kEffigies); ++i)
+                {
+                    if (at(Data::kEffigies[i].x, Data::kEffigies[i].y))
+                    {
+                        const int type = i < Data::kEffigyTypeCount ? Data::kEffigyType[i] : 0;
+                        t.effigy = static_cast<int>(i);
+                        height(Data::kEffigyZ[i]);
+                        if (type < Data::kRelicTypeCount)
+                        {
+                            t.icon = Data::kRelicTypeIcon[type];
+                            t.name = std::wstring(Data::kRelicTypeName[type]) + L" effigy";
+                        }
+                        break;
+                    }
+                }
+            }
+            else if (t.layer == kNoteLayer)
+            {
+                for (size_t i = 0; i < std::size(Data::kNotes); ++i)
+                {
+                    if (at(Data::kNotes[i].x, Data::kNotes[i].y))
+                    {
+                        t.note = static_cast<int>(i);
+                        t.icon = Data::kNoteIcon;
+                        height(Data::kNoteZ[i]);
+                        break;
+                    }
+                }
+            }
+            else if (t.layer >= 0 && static_cast<size_t>(t.layer) < std::size(Data::kLayers))
+            {
+                const auto& layer = Data::kLayers[t.layer];
+                t.icon = layer.icon;
+                t.color = {Style::srgb8(layer.r), Style::srgb8(layer.g), Style::srgb8(layer.b), 1.0f};
+                for (size_t i = 0; i < layer.count && i < Data::kLayerZ[t.layer].count; ++i)
+                {
+                    if (at(layer.points[i].x, layer.points[i].y))
+                    {
+                        height(Data::kLayerZ[t.layer].z[i]);
+                        break;
+                    }
+                }
+            }
+            else if (t.layer == kPalSpeciesLayer)
+            {
+                t.name = display_name(g_track_pal) + L" spawn";
+                for (const auto& p : m_track_pts)
+                {
+                    if (at(p.x, p.y))
+                    {
+                        t.z = p.z;
+                        t.has_z = true;
+                        break;
+                    }
+                }
+            }
+            else if (const auto z = m_poi_z.find(track_key(t.x, t.y)); z != m_poi_z.end())
+            {
+                t.z = z->second;
+                t.has_z = true;
+            }
+            if (t.name.empty())
+            {
+                t.name = t.layer == kWaypointLayer ? std::wstring(L"Waypoint") : world_item_name(t.layer);
+            }
+            if (!t.icon)
+            {
+                t.icon = kWaypointIcon;
+                t.color = kWaypointColor;
+            }
+        }
+
+        auto focus_start(FocusTarget t) -> void
+        {
+            const auto now = std::chrono::steady_clock::now();
+            t.on = true;
+            t.last_seen = now;
+            // A Pal has walked on since the scan that placed its marker. For a tracked Pal's
+            // spawn spot this also means: a real one standing there is the target.
+            if (focus_find_actor(t, is_pal_layer(t.layer) ? 3000.0 : 500.0))
+            {
+                // Dungeon mouths and schematic towers are actors too, but stay put.
+                t.moves = is_pal_layer(t.layer) || t.layer == kEggLayer;
+                std::wstring id;
+                if (is_pal_layer(t.layer) && pal_state(t.obj, id) != PalState::Unknown)
+                {
+                    t.species = Collected::species_key(id);
+                    t.name = display_name(id);
+                }
+                if (!t.moves)
+                {
+                    t.obj = nullptr;
+                    t.idx = -1;
+                }
+            }
+            else if (t.layer == kPalSpeciesLayer)
+            {
+                for (const auto& sight : m_sights)   // out of range, but a real one
+                {
+                    if (std::hypot(sight.x - t.x, sight.y - t.y) < 500.0)
+                    {
+                        t.moves = true;
+                        t.x = sight.x;
+                        t.y = sight.y;
+                        t.z = sight.z;
+                        t.has_z = true;
+                        t.last_seen = sight.last_seen;
+                        t.species = Collected::species_key(g_track_pal);
+                        t.name = display_name(g_track_pal);
+                        break;
+                    }
+                }
+            }
+            else if (is_pal_layer(t.layer))
+            {
+                t.moves = true;   // not loaded right now: looked for, and dropped if it stays away
+            }
+            focus_details_if_fixed(t);
+            m_focus = std::move(t);
+            m_next_compass_recompute = {};
+            m_next_focus = {};
+            g_wp_on = !m_focus.moves;
+            if (g_wp_on)
+            {
+                g_wp_x = m_focus.x;
+                g_wp_y = m_focus.y;
+                g_wp_z = m_focus.has_z ? m_focus.z : 1.0e9;
+                g_wp_layer = m_focus.layer;
+            }
+            save_settings();
+            focus_say(L"Focused on " + m_focus.name + L" (F3 to stop)");
+        }
+        auto focus_details_if_fixed(FocusTarget& t) -> void
+        {
+            if (!t.moves)
+            {
+                focus_details(t);
+            }
+            else if (t.name.empty())
+            {
+                t.name = world_item_name(t.layer);
+            }
+            if (!t.icon)
+            {
+                t.icon = kWaypointIcon;
+                t.color = kWaypointColor;
+            }
+        }
+
+        auto focus_end(const std::wstring& why) -> void
+        {
+            m_focus = FocusTarget{};
+            m_next_compass_recompute = {};
+            g_wp_on = false;
+            save_settings();
+            focus_say(why);
+        }
+
+        // Every frame: follow a moving target. 4 times a second: is it done, gone, or is
+        // the way in behind us?
+        auto tick_focus() -> void
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (!m_focus_loaded)
+            {
+                m_focus_loaded = true;
+                if (const auto path = ways_in_path(); !path.empty())
+                {
+                    std::wifstream f(path.c_str());
+                    if (f)
+                    {
+                        m_ways_in = Focus::read_ways_in(f);
+                        Output::send<LogLevel::Default>(STR("[Lodestone] focus: {} saved way(s) in loaded\n"),
+                                                        m_ways_in.size());
+                    }
+                }
+                if (g_wp_on)
+                {
+                    FocusTarget t;
+                    t.on = true;
+                    t.layer = static_cast<int>(g_wp_layer);
+                    t.x = g_wp_x;
+                    t.y = g_wp_y;
+                    t.has_z = g_wp_z < 1.0e8;
+                    t.z = t.has_z ? g_wp_z : 0.0;
+                    focus_details(t);
+                    m_focus = std::move(t);
+                }
+            }
+            FocusTarget& t = m_focus;
+            if (!t.on)
+            {
+                return;
+            }
+            if (t.obj)
+            {
+                double x = 0, y = 0, z = 0;
+                if (slot_live(t.obj, t.idx) && Engine::actor_location(t.obj, x, y, z) && !(x == 0.0 && y == 0.0))
+                {
+                    t.x = x;
+                    t.y = y;
+                    t.z = z;
+                    t.has_z = true;
+                    t.last_seen = now;
+                }
+                else
+                {
+                    t.obj = nullptr;
+                    t.idx = -1;
+                    t.near_since = {};
+                }
+            }
+            if (now < m_next_focus)
+            {
+                return;
+            }
+            m_next_focus = now + std::chrono::milliseconds(250);
+            if (m_collected_known &&
+                ((t.effigy >= 0 && m_collected.contains(Collected::guid_key(Data::kEffigies[t.effigy].guid))) ||
+                 (t.note >= 0 && m_collected.contains(Collected::fold(Data::kNotes[t.note].row)))))
+            {
+                focus_end(L"Got it: " + t.name);
+                return;
+            }
+            if (t.layer == kPalSpeciesLayer && !t.moves && track_cleared(t.x, t.y, now))
+            {
+                focus_end(t.name + L": none here");   // the tracker ruled this spot out
+                return;
+            }
+            std::wstring id;
+            if (t.obj && is_pal_layer(t.layer) && pal_state(t.obj, id) == PalState::Gone)
+            {
+                focus_end(t.name + L": caught or defeated");
+                return;
+            }
+            double px = 0, py = 0, pz = 0, yaw = 0;
+            bool has_yaw = false;
+            if (!player_pose(px, py, pz, yaw, has_yaw))
+            {
+                return;
+            }
+            auto away = [&](double x, double y, double z) {
+                return std::sqrt((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz));
+            };
+            if (t.moves && !t.obj)
+            {
+                // Back in range is a new actor: the same species close to where it was.
+                if (focus_find_actor(t, is_pal_layer(t.layer) ? kTrackSameUU : 300.0))
+                {
+                    t.last_seen = now;
+                    t.near_since = {};
+                }
+                else if (now - t.last_seen > kTrackRemember)
+                {
+                    focus_end(t.name + L": not seen for 3 minutes");
+                    return;
+                }
+                else if (away(t.x, t.y, t.z) > kTrackReachUU)
+                {
+                    t.near_since = {};
+                }
+                else if (t.near_since == std::chrono::steady_clock::time_point{})
+                {
+                    t.near_since = now;
+                }
+                else if (now - t.near_since > kFocusGone)
+                {
+                    focus_end(t.name + L": no longer there");
+                    return;
+                }
+            }
+            if (const Focus::WayIn* w = focus_way_in())
+            {
+                const bool passed = Focus::passed_way_in(
+                    t.passed, away(w->x, w->y, w->z), away(t.x, t.y, t.has_z ? t.z : pz));
+                if (passed != t.passed)
+                {
+                    t.passed = passed;
+                    if (passed)
+                    {
+                        focus_say(L"This is the way in to " + t.name);
+                    }
+                }
+            }
+        }
+
+        // F3. In game: what you look at, else the nearest marker. On the map: the icon
+        // under the mouse. Again: stop (on the map, another icon switches to it).
+        auto toggle_focus() -> void
+        {
+            if (m_map_shown)
+            {
+                focus_from_map();
+            }
+            else if (m_focus.on)
+            {
+                focus_end(L"Focus off");
+            }
+            else
+            {
+                focus_from_view();
+            }
+        }
+
+        auto focus_from_view() -> void
+        {
+            double px = 0, py = 0, pz = 0, yaw = 0;
+            bool has_yaw = false;
+            if (!player_pose(px, py, pz, yaw, has_yaw))
+            {
+                return;
+            }
+            std::vector<FocusTarget> found;
+            auto add = [&](int layer, double x, double y, double z, bool has_z, const wchar_t* icon,
+                           const Engine::FLinearColor_& color) {
+                FocusTarget t;
+                t.layer = layer;
+                t.x = x;
+                t.y = y;
+                t.z = z;
+                t.has_z = has_z;
+                t.icon = icon;
+                t.color = color;
+                found.push_back(std::move(t));
+            };
+            if (g_world_marker)
+            {
+                for (const auto& it : m_world_items)
+                {
+                    if (is_layer_on(it.layer))
+                    {
+                        add(it.layer, it.x, it.y, it.z, it.has_z, it.icon, {it.r, it.g, it.b, it.a});
+                    }
+                }
+            }
+            for (const auto& [id, n] : m_nearest)
+            {
+                if (id != kWaypointLayer && is_layer_on(id))
+                {
+                    add(id, n.wx, n.wy, n.wz, n.has_z, n.icon, n.color);
+                }
+            }
+            UObject* const pc = live_mm_pc();
+            const bool can_look = pc && m_wll_ok == 1 && m_wll && m_vp_w > 1.0 && m_vp_h > 1.0;
+            std::vector<Focus::Choice> looked, near_me;
+            for (const auto& t : found)
+            {
+                const double z = t.has_z ? t.z : pz;
+                const double dist = std::sqrt((t.x - px) * (t.x - px) + (t.y - py) * (t.y - py) +
+                                              (z - pz) * (z - pz));
+                near_me.push_back({dist, 1.0e9, dist});
+                Focus::Choice c{0.0, -1.0, dist};   // not on screen
+                if (can_look)
+                {
+                    ParamsProjectToWidget pp{pc, {t.x, t.y, z + 120.0}, {}, false, false};
+                    if (Engine::call(m_wll, L"ProjectWorldLocationToWidgetPosition", pp) && pp.ReturnValue &&
+                        OffScreen::in_view(pp.ScreenPosition.X, pp.ScreenPosition.Y, m_vp_w, m_vp_h))
+                    {
+                        c.off = std::hypot(pp.ScreenPosition.X - m_vp_w / 2.0, pp.ScreenPosition.Y - m_vp_h / 2.0);
+                        c.limit = m_vp_h * 0.2;
+                    }
+                }
+                looked.push_back(c);
+            }
+            int pick = Focus::pick(looked);
+            if (pick < 0)
+            {
+                pick = Focus::pick(near_me);
+            }
+            if (pick < 0)
+            {
+                focus_say(L"Nothing to focus on. Turn on a layer, or point at an icon on the map and press F3");
+                return;
+            }
+            focus_start(std::move(found[static_cast<size_t>(pick)]));
+        }
+
+        // The mouse in the overlay canvas's own units, the ones dots are placed in. Every
+        // layout is checked before the first call; a mismatch only turns this off.
+        struct ParamsGeometry
+        {
+            alignas(16) uint8_t ReturnValue[0x40]{};
+        };
+        struct ParamsMouse
+        {
+            Engine::FVector2D_ ReturnValue{};
+        };
+        struct ParamsAbsoluteToLocal
+        {
+            alignas(16) uint8_t Geometry[0x40]{};          // 0x00
+            Engine::FVector2D_ AbsoluteCoordinate{};       // 0x40
+            Engine::FVector2D_ ReturnValue{};              // 0x50
+        };
+        auto map_mouse(double& x, double& y) -> bool
+        {
+            auto* wll = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr,
+                                                                   STR("/Script/UMG.Default__WidgetLayoutLibrary"));
+            auto* sbl = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr,
+                                                                   STR("/Script/UMG.Default__SlateBlueprintLibrary"));
+            if (m_mouse_ok < 0)
+            {
+                m_mouse_ok = verify_params(m_layer_canvas, L"GetCachedGeometry", {{L"ReturnValue", 0x00}}) &&
+                                     verify_params(wll, L"GetMousePositionOnPlatform", {{L"ReturnValue", 0x00}}) &&
+                                     verify_params(sbl, L"AbsoluteToLocal",
+                                                   {{L"Geometry", 0x00},
+                                                    {L"AbsoluteCoordinate", 0x40},
+                                                    {L"ReturnValue", 0x50}})
+                                 ? 1
+                                 : 0;
+                Output::send<LogLevel::Default>(STR("[Lodestone] focus: map mouse {}\n"),
+                                                m_mouse_ok ? STR("ready") : STR("UNAVAILABLE (layout mismatch)"));
+            }
+            ParamsGeometry geo{};
+            ParamsMouse mouse{};
+            if (m_mouse_ok != 1 || !Engine::call_sized(m_layer_canvas, L"GetCachedGeometry", geo) ||
+                !Engine::call_sized(wll, L"GetMousePositionOnPlatform", mouse))
+            {
+                return false;
+            }
+            ParamsAbsoluteToLocal local{};
+            std::memcpy(local.Geometry, geo.ReturnValue, sizeof(local.Geometry));
+            local.AbsoluteCoordinate = mouse.ReturnValue;
+            if (!Engine::call_sized(sbl, L"AbsoluteToLocal", local))
+            {
+                return false;
+            }
+            x = local.ReturnValue.X;
+            y = local.ReturnValue.Y;
+            return x == x && y == y;
+        }
+
+        auto focus_from_map() -> void
+        {
+            if (m_menu_open || m_collapsed || !m_calibration || !m_layer_canvas ||
+                !slot_live(m_layer_canvas, m_layer_canvas_idx))
+            {
+                return;
+            }
+            double mx = 0, my = 0;
+            if (!map_mouse(mx, my))
+            {
+                focus_say(L"Cannot read the mouse on the map. Close it, look at a marker and press F3");
+                return;
+            }
+            const double scale = dot_render_scale(m_applied_zoom);
+            const size_t pooled = std::min(m_emit_cursor, m_dots.size());
+            std::vector<Focus::Choice> choices(pooled, Focus::Choice{0.0, -1.0, 0.0});
+            double closest = 1.0e18;
+            for (size_t i = 0; i < pooled; ++i)
+            {
+                const Dot& d = m_dots[i];
+                if (d.base_hidden || d.backing || !is_layer_on(d.layer_id))
+                {
+                    continue;
+                }
+                const auto pos = project(d.wx, d.wy);   // NaN on the other map: never picked
+                choices[i].off = std::hypot(pos.x - mx, pos.y - my);
+                choices[i].limit = d.base_size * scale * 0.75;   // the icon and a little around it
+                closest = std::min(closest, choices[i].off == choices[i].off ? choices[i].off : closest);
+            }
+            const int pick = Focus::pick(choices);
+            Output::send<LogLevel::Default>(
+                STR("[Lodestone] focus: map mouse at ({:.0f},{:.0f}), closest icon {:.1f} away, icon scale {:.3f}, {}\n"),
+                mx, my, closest, scale, pick < 0 ? STR("none under it") : STR("picked one"));
+            if (pick < 0)
+            {
+                if (m_focus.on)
+                {
+                    focus_end(L"Focus off");
+                }
+                return;
+            }
+            const Dot& d = m_dots[static_cast<size_t>(pick)];
+            if (m_focus.on && m_focus.layer == d.layer_id &&
+                std::hypot(m_focus.x - d.wx, m_focus.y - d.wy) < (m_focus.moves ? 500.0 : 2.0))
+            {
+                focus_end(L"Focus off");
+                return;
+            }
+            FocusTarget t;
+            t.layer = d.layer_id;
+            t.x = d.wx;
+            t.y = d.wy;
+            t.icon = d.icon;
+            t.color = d.color;
+            focus_start(std::move(t));
+        }
+
+        // F4: the player is standing at the way in to the focused target.
+        auto save_way_in_here() -> void
+        {
+            double px = 0, py = 0, pz = 0, yaw = 0;
+            bool has_yaw = false;
+            if (m_focus.moves)
+            {
+                focus_say(L"A way in only works for something that stays put");
+                return;
+            }
+            if (!player_pose(px, py, pz, yaw, has_yaw))
+            {
+                return;
+            }
+            const bool kept = Focus::save_way_in(m_ways_in, {m_focus.x, m_focus.y, px, py, pz});
+            m_focus.passed = kept;   // we are standing at it
+            m_next_compass_recompute = {};
+            bool written = false;
+            if (const auto path = ways_in_path(); !path.empty())
+            {
+                std::wofstream f(path.c_str(), std::ios::trunc);
+                if (f)
+                {
+                    Focus::write_ways_in(f, m_ways_in);
+                    f.flush();
+                    written = f.good();
+                }
+            }
+            Output::send<LogLevel::Default>(
+                STR("[Lodestone] focus: way in {} for target ({:.0f},{:.0f}): ({:.0f},{:.0f},{:.0f}) = map ({}, {})\n"),
+                kept ? STR("saved") : STR("removed"), m_focus.x, m_focus.y, px, py, pz,
+                std::llround((py - 158000.0) / 459.0), std::llround((px + 123888.0) / 459.0));
+            focus_say(!written ? L"Could not write ways_in.txt: kept until you quit"
+                      : kept   ? L"Way in saved here (F4 here again removes it)"
+                               : L"Way in removed");
+        }
+
+        // The text under the compass: what, how far, which way, and any hint.
+        auto tick_focus_label(bool active, double px, double py, double pz, double yaw, bool has_yaw) -> void
+        {
+            if (!m_focus_label || !m_focus_label_slot)
+            {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (active && now < m_next_focus_text)
+            {
+                return;
+            }
+            m_next_focus_text = now + std::chrono::milliseconds(250);
+            std::wstring text;
+            if (active && m_focus.on)
+            {
+                const FocusAim aim = focus_aim();
+                const double dx = aim.x - px, dy = aim.y - py;
+                text = m_focus.name;
+                if (m_focus.moves && !m_focus.obj)
+                {
+                    text += L" (last seen)";
+                }
+                text += aim.way_in ? L"\nWay in: " : L"\n";
+                text += Focus::guide_text(std::hypot(dx, dy), aim.z - pz, aim.has_z, has_yaw,
+                                          OffScreen::turn(dx, dy, yaw));
+                const wchar_t* tip = focus_way_in() ? nullptr : Focus::tip_for(m_focus.x, m_focus.y);
+                if (tip && !m_focus.moves)
+                {
+                    text += L"\n";
+                    text += tip;
+                }
+            }
+            if (active && now < m_focus_msg_until)
+            {
+                text += text.empty() ? L"" : L"\n";
+                text += m_focus_msg;
+            }
+            if (!text.empty() && text != m_focus_text)
+            {
+                Engine::ParamsSetText st{FText(text.c_str())};
+                Engine::call(m_focus_label, L"SetText", st);
+                m_focus_text = text;
+            }
+            if (text.empty() == m_focus_label_shown)
+            {
+                m_focus_label_shown = !text.empty();
+                Engine::ParamsSetVisibility v{m_focus_label_shown ? Engine::Vis_HitTestInvisible
+                                                                  : Engine::Vis_Collapsed};
+                Engine::call(m_focus_label, L"SetVisibility", v);
+            }
+        }
+
+        // The big map keeps every icon (that is where the next target is picked), so ring
+        // the focused one. Map open only, after the overlay canvas is known to be alive.
+        auto tick_focus_ring() -> void
+        {
+            if (m_focus_ring && (m_focus_ring_parent != m_layer_canvas || !slot_live(m_focus_ring, m_focus_ring_idx)))
+            {
+                m_focus_ring = m_focus_ring_slot = nullptr;   // went with the old map
+                m_focus_ring_shown = false;
+            }
+            const double nan = std::nan("");
+            const auto pos = m_focus.on && m_calibration ? project(m_focus.x, m_focus.y) : Project::Vec2{nan, nan};
+            const bool want = pos.x == pos.x && pos.y == pos.y;
+            if (want && !m_focus_ring)
+            {
+                auto* image_class =
+                    UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, STR("/Script/UMG.Image"));
+                if (!image_class)
+                {
+                    return;
+                }
+                FStaticConstructObjectParameters params{image_class, m_layer_canvas};
+                UObject* ring = UObjectGlobals::StaticConstructObject(params);
+                Engine::ParamsAddChildToCanvas add{ring, nullptr};
+                if (!ring || !Engine::call(m_layer_canvas, L"AddChildToCanvas", add) || !add.ReturnValue)
+                {
+                    return;
+                }
+                m_focus_ring = ring;
+                m_focus_ring_idx = ring->GetInternalIndex();
+                m_focus_ring_slot = add.ReturnValue;
+                m_focus_ring_parent = m_layer_canvas;
+                m_focus_ring_shown = true;   // a new widget is visible
+                constexpr double px = 56.0;
+                Style::make_round(ring, px / 2.0, 5.0, 1.0f, 0.82f, 0.15f, 1.0f);
+                Engine::ParamsSetColorAndOpacity c{{1.0f, 0.82f, 0.15f, 0.30f}};
+                Engine::call(ring, L"SetColorAndOpacity", c);
+                Engine::ParamsSetAutoSize aut{false};
+                Engine::call(m_focus_ring_slot, L"SetAutoSize", aut);
+                Engine::ParamsSetAlignment al{{0.5, 0.5}};
+                Engine::call(m_focus_ring_slot, L"SetAlignment", al);
+                Engine::ParamsSetSize size{{px, px}};
+                Engine::call(m_focus_ring_slot, L"SetSize", size);
+            }
+            if (!m_focus_ring)
+            {
+                return;
+            }
+            if (want)
+            {
+                Engine::ParamsSetPosition at{{pos.x, pos.y}};
+                Engine::call(m_focus_ring_slot, L"SetPosition", at);
+                const double scale = dot_render_scale(m_applied_zoom);
+                Engine::ParamsSetRenderScale rs{{scale, scale}};
+                Engine::call(m_focus_ring, L"SetRenderScale", rs);
+            }
+            if (want != m_focus_ring_shown)
+            {
+                Engine::ParamsSetVisibility v{want ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
+                Engine::call(m_focus_ring, L"SetVisibility", v);
+                m_focus_ring_shown = want;
+            }
+        }
+
         auto drop_world_marks() -> void
         {
+            m_focus_label = m_focus_label_slot = nullptr;
+            m_focus_text.clear();
+            m_focus_label_shown = false;
             m_wm_canvas = nullptr;
             m_wm_canvas_idx = -1;
             for (auto& m : m_wm)
@@ -9646,6 +10501,28 @@ inline bool g_wp_on = false;
                         Engine::ParamsSetVisibility v{Engine::Vis_Collapsed};
                         Engine::call(w, L"SetVisibility", v);
                     }
+                }
+            }
+            {
+                FStaticConstructObjectParameters fp{txt_class, m_wm_canvas};
+                m_focus_label = UObjectGlobals::StaticConstructObject(fp);
+                m_focus_label_slot = m_focus_label ? add_child(m_focus_label, 0.5, 0.0) : nullptr;
+                if (m_focus_label_slot)
+                {
+                    // Top centre, below the compass and its "behind you" row when it is there.
+                    Engine::ParamsSetAnchors an{0.5, 0.0, 0.5, 0.0};
+                    Engine::call(m_focus_label_slot, L"SetAnchors", an);
+                    const double top = g_compass && g_compass_ay < 0.25 ? g_compass_oy + g_compass_h + 62.0 : 60.0;
+                    Engine::ParamsSetOffsets lo{0.0f, static_cast<float>(top), 1400.0f, 160.0f};
+                    Engine::call(m_focus_label_slot, L"SetOffsets", lo);
+                    Engine::ParamsSetTextColor tc{{1.0f, 0.88f, 0.45f, 1.0f}, 0};
+                    Engine::call(m_focus_label, L"SetColorAndOpacity", tc);
+                    Engine::ParamsSetJustification j{1};   // centre
+                    Engine::call(m_focus_label, L"SetJustification", j);
+                    Engine::ParamsSetRenderScale rs{{0.7, 0.7}};
+                    Engine::call(m_focus_label, L"SetRenderScale", rs);
+                    Engine::ParamsSetVisibility v{Engine::Vis_Collapsed};
+                    Engine::call(m_focus_label, L"SetVisibility", v);
                 }
             }
             m_wm_root_name = root_name;
@@ -9861,7 +10738,7 @@ inline bool g_wp_on = false;
             Engine::FLinearColor_ color;
             double wx, wy, wz;     // no known height = the player's: right direction, no up/down
             std::wstring name;     // empty = no label while it is in view
-            bool first;            // the tracked Pal: never the one without an arrow
+            bool first;            // the tracked Pal, the focus: never the one without an arrow
             int kind = -1;         // the tracked Pal's TrackKind (see kind_color)
             double dist = 0.0;
             bool show = false;
@@ -9900,7 +10777,8 @@ inline bool g_wp_on = false;
             std::stable_sort(off.begin(), off.end(), [&](size_t a, size_t b) {
                 return reqs[a].first != reqs[b].first ? reqs[a].first : reqs[a].dist < reqs[b].dist;
             });
-            off.resize(std::min(off.size(), static_cast<size_t>(g_world_arrow_max)));
+            // The focused target, and a real tracked Pal next to it, always get their arrow.
+            off.resize(std::min(off.size(), static_cast<size_t>(std::max(g_world_arrow_max, m_focus.on ? 2 : 0))));
             // Slot order, not distance, so two in the same direction do not trade places.
             std::sort(off.begin(), off.end());
             std::vector<double> angles;
@@ -10171,6 +11049,7 @@ inline bool g_wp_on = false;
                 Output::send<LogLevel::Default>(STR("[Lodestone] world marker projection {}\n"),
                                                 m_wll_ok ? STR("ready") : STR("UNAVAILABLE (layout mismatch)"));
             }
+            tick_focus_label(active, px, py, pz, yaw, has_yaw);
             if (!active || m_wll_ok != 1)
             {
                 for (auto& m : m_wm)
@@ -10184,7 +11063,7 @@ inline bool g_wp_on = false;
             // Slot 0: the tracked Pal.
             {
                 const Nearest* n = nullptr;
-                if (is_layer_on(kPalSpeciesLayer))
+                if (is_layer_on(kPalSpeciesLayer) && focus_allows_tracked())
                 {
                     auto it = m_nearest.find(kPalSpeciesLayer);
                     if (it != m_nearest.end() && it->second.has_z)
@@ -10260,7 +11139,7 @@ inline bool g_wp_on = false;
                         break;
                     }
                 }
-                if (!item)
+                if (!item || m_focus.on)
                 {
                     hide_world_mark(m);
                     continue;
@@ -10268,6 +11147,17 @@ inline bool g_wp_on = false;
                 reqs.push_back({&m, item->icon, {item->r, item->g, item->b, item->a}, item->x, item->y,
                                 item->has_z ? item->z : pz,
                                 item->label ? world_item_name(item->layer) : std::wstring{}, false});
+            }
+            if (m_focus.on)
+            {
+                const FocusAim aim = focus_aim();
+                reqs.push_back({&m_wm[kFocusSlot], aim.way_in ? kWaypointIcon : m_focus.icon,
+                                aim.way_in ? kWaypointColor : m_focus.color, aim.x, aim.y, aim.has_z ? aim.z : pz,
+                                aim.way_in ? std::wstring(L"Way in") : m_focus.name, true});
+            }
+            else
+            {
+                hide_world_mark(m_wm[kFocusSlot]);
             }
             place_world_marks(reqs, pc, px, py, pz, yaw, has_yaw);
             for (const auto& r : reqs)
@@ -11116,47 +12006,6 @@ inline bool g_wp_on = false;
 
         // Apply the minimap hotkey requests (set on the input thread) on the game
         // thread. Called from whichever loop drives the minimap.
-        // F3 handler (game thread). No waypoint set -> lock onto the nearest thing currently
-        // on the compass (min distance across the enabled layers). Already set -> clear it.
-        // The chosen point is a fixed world coordinate; the compass tick recomputes its
-        // distance each 1 Hz so it counts down as you walk. m_nearest is populated by the
-        // compass tick, so this needs the map opened once (or a live layer scanned).
-        auto toggle_waypoint() -> void
-        {
-            if (g_wp_on)
-            {
-                g_wp_on = false;
-                Output::send<LogLevel::Default>(STR("[Lodestone] waypoint cleared\n"));
-                save_settings();
-                return;
-            }
-            const Nearest* best = nullptr;
-            for (const auto& [id, n] : m_nearest)
-            {
-                if (id == kWaypointLayer || !is_layer_on(id))
-                {
-                    continue;
-                }
-                if (!best || n.dist_uu < best->dist_uu)
-                {
-                    best = &n;
-                }
-            }
-            if (!best)
-            {
-                Output::send<LogLevel::Default>(
-                    STR("[Lodestone] waypoint: nothing near to mark -- open the map once and "
-                        "enable a layer\n"));
-                return;
-            }
-            g_wp_x = best->wx;
-            g_wp_y = best->wy;
-            g_wp_on = true;
-            Output::send<LogLevel::Default>(STR("[Lodestone] waypoint set @ ({:.0f},{:.0f}) dist {:.0f}m\n"),
-                                            g_wp_x, g_wp_y, best->dist_uu / 100.0);
-            save_settings();
-        }
-
         auto handle_minimap_input() -> void
         {
             if (m_minimap_toggle_req.exchange(false))   // F8
@@ -11188,13 +12037,20 @@ inline bool g_wp_on = false;
                 g_compass = !g_compass;
                 save_settings();
             }
-            if (m_census_req.exchange(false))   // F4 (dev): dump the spawner tables
+            if (m_f4_req.exchange(false))
             {
-                census_spawners();
+                if (m_focus.on)
+                {
+                    save_way_in_here();
+                }
+                else if (g_debug)
+                {
+                    census_spawners();
+                }
             }
-            if (m_waypoint_req.exchange(false))   // F3: mark nearest as waypoint, or clear it
+            if (m_focus_req.exchange(false))
             {
-                toggle_waypoint();
+                toggle_focus();
             }
         }
 
@@ -11228,6 +12084,7 @@ inline bool g_wp_on = false;
                 // minimap-side AV can't starve it via the shared __except below -- on a
                 // server the strip had been dying because a fault after tick_minimap skipped
                 // build_compass/tick_compass_strip every frame.
+                tick_focus();
                 build_compass();
                 tick_compass_strip();
                 build_world_marks();
@@ -11548,7 +12405,12 @@ inline bool g_wp_on = false;
             const double cam_b = (90.0 + yaw + g_compass_yaw_offset) * DEG;   // == compass cam_bearing
 
             size_t cursor = 0;
+            bool focus_turn = !m_focus.on;   // focused: only the calls at the end draw
             auto place = [&](double wx, double wy, const wchar_t* icon, const Engine::FLinearColor_& col) {
+                if (!focus_turn)
+                {
+                    return;
+                }
                 const double wdx = wx - px, wdy = wy - py;   // world offset (east, north)
                 double sox, soy;                             // screen offset from centre (right, up+)
                 if (rotate)
@@ -11748,7 +12610,14 @@ inline bool g_wp_on = false;
             place_live(kSchematicLayer, kSchematicIcon, kSchematicColor);
             place_live(kLuckyLayer, kLuckyIcon, kLuckyColor);
             place_live(kCatchLayer, kCatchIcon, kCatchColor);
-            if (m_track_kind != TrackSpawn)
+            if (m_focus.on)
+            {
+                focus_turn = true;
+                const FocusAim aim = focus_aim();
+                place(aim.x, aim.y, aim.way_in ? kWaypointIcon : m_focus.icon,
+                      Style::srgbf(aim.way_in ? kWaypointColor : m_focus.color));
+            }
+            if (m_track_kind != TrackSpawn && focus_allows_tracked())
             {
                 place_live(kPalSpeciesLayer, track_pal_icon(), kPalColor);
             }
@@ -12020,21 +12889,18 @@ inline bool g_wp_on = false;
                 // Tracked Pal: the live tracker's pick (a real one, else the nearest spawn
                 // point not yet checked) replaces the map-open pool's nearest dot.
                 overlay_tracked_pal(px, py);
-                // Sticky user waypoint (F3): one fixed world point the compass locks onto
-                // until cleared. Distance is recomputed here each 1 Hz from the live player
-                // position, so it counts DOWN as you walk and stays on the chosen point past
-                // closer nodes. Pure world-space -- no map-open pool involved.
-                if (g_wp_on && is_layer_on(kWaypointLayer))
-                {
-                    const double dx = g_wp_x - px, dy = g_wp_y - py;
-                    const double d = std::sqrt(dx * dx + dy * dy);
-                    m_nearest[kWaypointLayer] =
-                        Nearest{d, 0.0, g_wp_x, g_wp_y, kWaypointIcon, kWaypointColor};
-                }
-                else
-                {
-                    m_nearest.erase(kWaypointLayer);
-                }
+            }
+            // The focus: not on the 1 Hz clock, so a Pal's marker moves with the Pal.
+            if (m_focus.on)
+            {
+                const FocusAim aim = focus_aim();
+                m_nearest[kWaypointLayer] = Nearest{std::hypot(aim.x - px, aim.y - py), 0.0, aim.x, aim.y,
+                                                    aim.way_in ? kWaypointIcon : m_focus.icon,
+                                                    aim.way_in ? kWaypointColor : m_focus.color, aim.z, aim.has_z};
+            }
+            else
+            {
+                m_nearest.erase(kWaypointLayer);
             }
             // NO idle-skip (2026-07-20). It used to early-return here when the player had not
             // moved -- but that STRANDED markers collapsed: once a transient placed=0 (map
@@ -12103,7 +12969,7 @@ inline bool g_wp_on = false;
             std::wstring dbg;
             for (const auto& [layer_id, n] : m_nearest)
             {
-                if (!is_layer_on(layer_id))
+                if (!hud_shows(layer_id))
                 {
                     continue;
                 }
@@ -12703,6 +13569,7 @@ inline bool g_wp_on = false;
                 refresh_live_nearest();   // live actor-layer scan + lucky alert (fallback driver)
                 // Compass before minimap here too: tick_map_seh's __except would otherwise
                 // skip the compass whenever the (fragile) minimap tick AV'd mid-transition.
+                tick_focus();
                 build_compass();
                 tick_compass_strip();
                 build_world_marks();
@@ -12960,6 +13827,7 @@ inline bool g_wp_on = false;
             // Reveal a bounded slice of any pending Collapsed->Visible flips this frame,
             // so a dense layer coming on (toggle or map-open) can't spike Slate.
             drain_reveals();
+            tick_focus_ring();
 
             // F5 (game-thread consume): toggle the config popup. We are past find_map, so
             // the map is open. open/cancel set m_panel_relayout -> layout_panel renders below.

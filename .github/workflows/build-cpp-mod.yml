@@ -95,6 +95,12 @@ jobs:
             -I cpp-mod/mods/CairnMap/src \
             cpp-mod/tests/test_project.cpp -o test_project
           ./test_project
+      - name: Build and run focus mode tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra \
+            -I cpp-mod/mods/CairnMap/src \
+            cpp-mod/tests/test_focus.cpp -o test_focus
+          ./test_focus
       - name: Build and run in-world item tests
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra \
