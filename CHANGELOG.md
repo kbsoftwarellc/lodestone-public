@@ -4,7 +4,7 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.4.5 — 2026-11-29
+## 0.4.5 — 2026-11-29 (commit ad5bcff, DLL sha256 778759e7…)
 - The effigy type list no longer offers Move Speed (Mimog Effigy): none are placed
   in the world. Guides say you get one for catching 5 of a species. Any type with
   none in the data is hidden, and a saved filter for one loads as All types.
