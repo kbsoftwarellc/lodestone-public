@@ -4,7 +4,7 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.4.0 — 2026-11-29
+## 0.4.0 — 2026-11-29 (commit 17219c8, DLL sha256 b1288a34…)
 - In-world markers for every item on a layer that is on, as you get close: ore,
   chests, eggs, notes, dungeons, towers and the rest. Height included, so the icon
   sits on the item. Effigies and notes show within `WorldMarkerRange` (300 m),
