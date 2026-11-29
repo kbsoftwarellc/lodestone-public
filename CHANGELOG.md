@@ -4,6 +4,55 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.4.3 — 2026-11-29 (commit 692690b, DLL sha256 93d4b2ab…)
+- In-world markers that are out of view (behind you, off to a side, above or below)
+  no longer disappear: they move to a ring around the middle of the screen, with an
+  arrow toward them and the distance. Right = turn right, bottom = behind you.
+- The nearest `WorldArrowMax` (8, up to 16, 0 = off) get one, the tracked Pal always
+  first. Icons in the same direction spread out; each arrow still points the real way.
+- A real tracked Pal stands out from a spot where one might spawn. Real: bigger icon,
+  pulsing red glow, red text (bigger, pulsing, red distance on the compass). Last
+  seen: steady orange. Possible spawn: smaller and faded.
+
+## 0.4.2 — 2026-11-29 (commit 7b4013d, DLL sha256 2e79360a…)
+- Track a Pal: a spawn point is ruled out as soon as another Pal from its list is
+  seen there, before you reach it (a point spawns one group at a time). It stays
+  hidden while that Pal is there and for 10 minutes after. The Pal must be wild,
+  within 30 m of the point, and clearly nearest to it; Pals that can come with the
+  tracked one do not count. A real tracked Pal still always wins.
+- Hidden points no longer stay hidden when you switch to another Pal.
+
+## 0.4.1 — 2026-11-29 (commit 4d44950, not handed out: part of 0.4.2)
+- Items inside dungeons no longer show as pins on the map, or on the compass and
+  minimap while you are on the surface: all Life Lotus (700) and Dog Coins (128),
+  and the underground part of Paldium (887 of 2060), Ore Rocks (368), Mushrooms
+  (79) and Skill Fruit (4). Those pins pointed at empty ground. The data does not
+  say which entrance leads to which room, so they cannot be moved to the entrance.
+- Inside a dungeon the compass and minimap show the ones in there with you, like
+  the in-world icons.
+- Life Lotus and Dog Coin are marked "(dungeon)" in the panel; the other counts are
+  what the map can show.
+
+## 0.4.0 — 2026-11-29 (commit 17219c8, DLL sha256 b1288a34…)
+- In-world markers for every item on a layer that is on, as you get close: ore,
+  chests, eggs, notes, dungeons, towers and the rest. Height included, so the icon
+  sits on the item. Effigies and notes show within `WorldMarkerRange` (300 m),
+  everything else within `WorldItemRange` (150 m, 0 = off).
+- At most `WorldItemMax` icons at once (20, up to 30), nearest first and 5 per
+  layer. The nearest of each layer also shows its name and distance.
+- Distance counts height, so dungeon items (Life Lotus, Dog Coins) show only when
+  you are in there with them. Enemy Camps and most Kinship Peaches have no known
+  height: their icon is level with you (right direction, no up/down).
+- Effigy and note markers no longer need the map opened first, and never show one
+  you have already collected. Fast travel, towers and sealed realms still need the
+  map opened once.
+- A marker on a live thing (egg, dungeon, schematic, Pal) goes away as soon as the
+  game removes it. Ore, chests and other fixed spots stay: the mod cannot tell
+  whether one has been emptied.
+- Collected notes: names are compared without upper/lower case, and the check now
+  notices any change to the list, not just its length. A possible fix for notes
+  that stayed on the compass after being collected.
+
 ## 0.3.3 — 2026-11-29 (commit 67ead89, DLL sha256 c2f9323f…)
 - Track a Pal: a real one always beats a possible spawn spot, however far away it
   is. The target is the nearest one in view, else one seen in the last 3 minutes

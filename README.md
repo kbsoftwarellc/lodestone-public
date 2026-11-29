@@ -118,7 +118,7 @@ needed and it'll remember.
 |---|---|---|
 | Collectables | Effigies (407), Notes (64), Eggs (live, nearby) | — |
 | Ores | Coal (496), Quartz (523), Sulfur (279), Hexolite (349), Sky Ore (208), World Tree Ore (80), Magma (10), Night Stone (271) | Copper (1,396) |
-| Resources | Oil (185), Fruit Tree (65) | Lotus (700), Dog Coin (128) |
+| Resources | Oil (185), Fruit Tree (65) | Lotus (700) and Dog Coin (128), both only inside dungeons: no map pins |
 | Points of Interest | Outposts (59) | Chests (1,559), Junk (670) |
 
 ## Roadmap

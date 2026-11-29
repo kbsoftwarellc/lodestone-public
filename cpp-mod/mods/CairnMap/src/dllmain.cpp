@@ -58,11 +58,15 @@
 #include "cairn_data.hpp"
 #include "cairn_relic_types.hpp"
 #include "cairn_relic_z.hpp"
+#include "cairn_point_z.hpp"
+#include "cairn_world_items.hpp"
+#include "cairn_spawn_tell.hpp"
+#include "cairn_offscreen.hpp"
 
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.3.3"
+#define LODESTONE_VERSION L"0.4.3"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -99,6 +103,17 @@ namespace CairnMap
     // pointing me exactly to the location".
     inline bool g_world_marker = true;
     inline double g_world_marker_range = 300.0;
+
+    // The same, for every item of every layer that is on (Kenny 11-29: "show all items in
+    // game as you get close"): within WorldItemRange metres (0 = off), at most
+    // WorldItemMax icons. Effigies and notes use WorldMarkerRange.
+    inline double g_world_item_range = 150.0;
+    inline int g_world_item_max = 20;
+
+    // Markers that are out of view move to a ring around the middle of the screen with an
+    // arrow toward them (Kenny 11-29: "just arrow pointing behind me"): the nearest this
+    // many, the tracked Pal always among them. 0 = none.
+    inline int g_world_arrow_max = 8;
 
     // How many EV stops brighter the minimap terrain is rendered at night
     // (MinimapTerrainNightBoost). The terrain is a LIT capture, so it is exactly as dark
@@ -1238,6 +1253,21 @@ inline bool g_wp_on = false;
             return off.resolved;
         }
 
+        // FNames ignore case, but their text keeps whichever case the process saw first, so
+        // the same key can read differently on two machines. Compare keys in upper case
+        // (guid_key already is).
+        inline auto fold(std::wstring key) -> std::wstring
+        {
+            for (auto& c : key)
+            {
+                if (c >= L'a' && c <= L'z')
+                {
+                    c = static_cast<wchar_t>(c - L'a' + L'A');
+                }
+            }
+            return key;
+        }
+
         inline auto resolve(Offsets& off) -> bool
         {
             return resolve(off, STR("/Script/Pal.PalPlayerRecordDataRepInfoArrayThreadSafe_BoolVal"),
@@ -1309,7 +1339,7 @@ inline bool g_wp_on = false;
                         continue;
                     }
                     const auto* key = reinterpret_cast<const FName*>(item + off.key);
-                    out.insert(key->ToString());
+                    out.insert(fold(key->ToString()));
                 }
             }
             return true;
@@ -1712,6 +1742,8 @@ inline bool g_wp_on = false;
             // compass showed a plain amber circle for the nearest note (Kenny 2026-11-26).
             bool backing = false;
         };
+        static constexpr int kWorldItemSlots = 30;      // in-world item icons built
+        static constexpr int kWorldItemPerLayer = 5;    // of one layer at once
         std::vector<Dot> m_dots;                           // pooled dot widgets
         std::unordered_map<int, bool> m_layer_on;          // toggle state per layer id
 
@@ -1924,7 +1956,8 @@ inline bool g_wp_on = false;
             // all -- the white squares on the strip.
             bool styled = false;
             Engine::FLinearColor_ cur_color{};   // last tint applied
-            float cur_opacity = 1.0f;            // dimmed while parked off the arc
+            float cur_opacity = 1.0f;            // dimmed while parked off the arc / only a maybe
+            int cur_kind = -1;                   // label colour set for this TrackKind (kind_color)
         };
         // Off-arc chrome, made on first use: a « / » chevron at each strip end and the
         // "behind" caption beside the row under it. Shown only while their zone has markers.
@@ -2001,6 +2034,31 @@ inline bool g_wp_on = false;
         };
         std::vector<TrackPt> m_track_pts;   // every kept spawn point (place_tracked_pal)
         std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_track_cleared;
+        // Points hidden because another Pal from the same area's list is standing there
+        // (Kenny 11-29: "I see something spawned there so I know immediately it's not a
+        // mimog spawn"), and which one. A subset of m_track_cleared. See apply_tells.
+        std::unordered_map<uint64_t, std::wstring> m_track_told;
+        std::wstring m_cleared_pal;   // species m_track_cleared / m_track_told belong to
+        // Every surface spawn point in the world and every species each area can spawn:
+        // fixed tables, read once. Per tracked Pal: the areas whose points are marked, with
+        // the species that can come WITH it (so seeing one says nothing).
+        std::vector<SpawnTell::Point> m_spawn_pts;
+        std::unordered_map<uint32_t, std::unordered_set<std::wstring>> m_area_species;
+        std::unordered_map<uint32_t, std::unordered_set<std::wstring>> m_track_areas;
+        std::unordered_set<std::wstring> m_tell_species;   // any species that can be a tell
+        size_t m_tell_seen = 0, m_tell_matched = 0, m_tell_unclear = 0;   // since the last log line
+        std::chrono::steady_clock::time_point m_next_tell_log{};
+        // Hidden points are about ONE species: start over when another is tracked.
+        auto reset_cleared_if_retargeted() -> void
+        {
+            if (m_cleared_pal != g_track_pal)
+            {
+                m_cleared_pal = g_track_pal;
+                m_track_cleared.clear();
+                m_track_told.clear();
+                m_track_reach.clear();
+            }
+        }
         // What the tracked-Pal target is. A real Pal always beats a possible spawn point,
         // however far away it is (Kenny 11-29): seen now, else seen lately, else a point.
         enum TrackKind : int
@@ -2063,6 +2121,7 @@ inline bool g_wp_on = false;
             }
             if (now - it->second > kTrackForget)
             {
+                m_track_told.erase(it->first);
                 m_track_cleared.erase(it);
                 return false;
             }
@@ -2110,6 +2169,19 @@ inline bool g_wp_on = false;
             kLivePal,
             kLiveKinds
         };
+        // Live actors near the player, per layer, for the in-world markers. Filled by
+        // refresh_live_nearest; each is slot-checked again before every use, so one that
+        // is gone (egg picked up) loses its marker at once. Game-thread driver only.
+        std::unordered_map<int, std::vector<LiveCand>> m_live_items;
+        static constexpr double kLiveItemReach = 60000.0;   // 600 m: the player moves between scans
+        static auto add_live_item(std::vector<LiveCand>* all, UObject* o, double d2) -> void
+        {
+            if (all && d2 <= kLiveItemReach * kLiveItemReach)
+            {
+                all->push_back({o, o->GetInternalIndex()});
+            }
+        }
+        std::unordered_map<uint64_t, double> m_poi_z;   // fast travel / towers / sealed realms, by position
         std::mutex m_live_mx;
         std::vector<LiveCand> m_live_cands[kLiveKinds];   // guarded by m_live_mx
         bool m_live_cands_fresh[kLiveKinds]{};            // guarded by m_live_mx
@@ -2127,7 +2199,9 @@ inline bool g_wp_on = false;
         std::atomic<UObject*> m_pc_pub{nullptr};
         std::atomic<int32_t> m_pc_pub_idx{-1};
         // Collected state while the map is closed (refresh_collected_closed, update thread).
-        size_t m_collected_seen = SIZE_MAX;   // obtained-key count last applied
+        bool m_collected_applied = false;     // m_collected is what the pool shows
+        std::unordered_set<std::wstring> m_collected;   // obtained keys, last good read
+        bool m_collected_known = false;                 // m_collected has been read at all
         std::chrono::steady_clock::time_point m_next_collected_poll{};
         // Catch layer (game thread). Capture counts come off the local player record; "is
         // this id a Pal at all" comes from the character database, remembered per id.
@@ -2356,6 +2430,13 @@ inline bool g_wp_on = false;
                 num(L"WorldMarker", wm, 0.0, 1.0);
                 g_world_marker = wm >= 0.5;
                 num(L"WorldMarkerRange", g_world_marker_range, 10.0, 5000.0);
+                num(L"WorldItemRange", g_world_item_range, 0.0, 1000.0);
+                double wi = g_world_item_max;
+                num(L"WorldItemMax", wi, 1.0, static_cast<double>(kWorldItemSlots));
+                g_world_item_max = static_cast<int>(wi);
+                double wa = g_world_arrow_max;
+                num(L"WorldArrowMax", wa, 0.0, 16.0);
+                g_world_arrow_max = static_cast<int>(wa);
             }
             num(L"CompassX", g_compass_ox, 0.0, 4000.0);
             num(L"CompassY", g_compass_oy, 0.0, 4000.0);
@@ -2649,9 +2730,17 @@ inline bool g_wp_on = false;
             f << L"CatchBelow=" << g_catch_below << L"\n";
             f << L"#\n";
             f << L"# In-world marker: an icon on screen right over the tracked Pal (or its nearest\n";
-            f << L"# unchecked spawn point) and the nearest effigy, within WorldMarkerRange metres.\n";
+            f << L"# unchecked spawn point), effigies and notes within WorldMarkerRange metres, and\n";
+            f << L"# everything else on a layer that is ON within WorldItemRange metres (0 = none).\n";
+            f << L"# At most WorldItemMax icons at once (up to " << kWorldItemSlots << L"), nearest first, "
+              << kWorldItemPerLayer << L" per layer.\n";
             f << L"WorldMarker=" << (g_world_marker ? 1 : 0) << L"\n";
             f << L"WorldMarkerRange=" << g_world_marker_range << L"\n";
+            f << L"WorldItemRange=" << g_world_item_range << L"\n";
+            f << L"WorldItemMax=" << g_world_item_max << L"\n";
+            f << L"# Of those, how many may show while out of view (behind you, off to a side), on a\n";
+            f << L"# ring around the middle of the screen with an arrow toward them (0 = none, up to 16).\n";
+            f << L"WorldArrowMax=" << g_world_arrow_max << L"\n";
             f << L"#\n";
             f << L"# Waypoint (F3): a sticky 'go here' target on the compass. On=1 when set;\n";
             f << L"# X/Y are its world coordinates. F3 sets it to the nearest marker, or clears it.\n";
@@ -2703,14 +2792,35 @@ inline bool g_wp_on = false;
             return it == m_layer_on.end() ? true : it->second;
         }
 
+        // Points of a kLayers row that are not inside a dungeon (see WorldItems::underground).
+        static auto surface_count(int id) -> int
+        {
+            static const std::vector<int> counts = [] {
+                std::vector<int> v;
+                for (size_t l = 0; l < std::size(Data::kLayers); ++l)
+                {
+                    int n = 0;
+                    for (size_t i = 0; i < Data::kLayers[l].count; ++i)
+                    {
+                        n += WorldItems::underground(Data::kLayerZ[l].z[i]) ? 0 : 1;
+                    }
+                    v.push_back(n);
+                }
+                return v;
+            }();
+            return counts[static_cast<size_t>(id)];
+        }
+
         // Total points of a layer, for the palworld.gg-style count badge. Static layers
-        // read their embedded count; the live layers (eggs / fast travel / towers / sealed
+        // read their embedded count (surface points only); the live layers (eggs / fast travel / towers / sealed
         // realms) have no static data, so count them from the placed dot pool.
         auto layer_count(int id) const -> int
         {
             if (id >= 0 && id < static_cast<int>(std::size(Data::kLayers)))
             {
-                return static_cast<int>(Data::kLayers[id].count);
+                // What the map can show; a layer that is all underground keeps its full count.
+                const int surface = surface_count(id);
+                return surface > 0 ? surface : static_cast<int>(Data::kLayers[id].count);
             }
             if (id == kEffigyLayer)
             {
@@ -2774,8 +2884,12 @@ inline bool g_wp_on = false;
             {
                 m_eff_found = -1;
                 m_note_found = -1;
+                m_collected_applied = false;   // pool placed without flags: the poll must apply them
                 return;
             }
+            m_collected = collected;
+            m_collected_known = true;
+            m_collected_applied = true;
             int ef = 0;
             for (size_t i = 0; i < std::size(Data::kEffigies); ++i)
             {
@@ -2787,7 +2901,7 @@ inline bool g_wp_on = false;
             int nf = 0;
             for (size_t i = 0; i < std::size(Data::kNotes); ++i)
             {
-                if (collected.contains(std::wstring(Data::kNotes[i].row)))
+                if (collected.contains(Collected::fold(Data::kNotes[i].row)))
                 {
                     ++nf;
                 }
@@ -2846,7 +2960,19 @@ inline bool g_wp_on = false;
             const auto& l = Data::kLayers[idx];
             // Show the real in-game item name (l.display), not the internal key -- the key
             // stays the settings.txt id + log label everywhere else.
-            return {PanelItem::Row, l.display, idx, l.icon, Style::srgb8(l.r), Style::srgb8(l.g), Style::srgb8(l.b)};
+            // A layer with nothing on the surface has no map pins: say where its items are,
+            // or the toggle looks broken.
+            static const std::vector<std::wstring> dungeon_labels = [] {
+                std::vector<std::wstring> v;
+                for (const auto& row : Data::kLayers)
+                {
+                    v.push_back(std::wstring(row.display) + L" (dungeon)");
+                }
+                return v;
+            }();
+            const wchar_t* label =
+                surface_count(idx) == 0 ? dungeon_labels[static_cast<size_t>(idx)].c_str() : l.display;
+            return {PanelItem::Row, label, idx, l.icon, Style::srgb8(l.r), Style::srgb8(l.g), Style::srgb8(l.b)};
         }
 
         // The panel model. Two modes (2026-07-19 redesign):
@@ -4141,6 +4267,7 @@ inline bool g_wp_on = false;
                     {
                         continue;
                     }
+                    m_poi_z[track_key(g.ReturnValue.X, g.ReturnValue.Y)] = g.ReturnValue.Z;
                     const auto pos = project(g.ReturnValue.X, g.ReturnValue.Y);
                     if (pos.x != pos.x || pos.x < -2000 || pos.x > 6000 || pos.y < -2000 || pos.y > 6000)
                     {
@@ -4804,7 +4931,8 @@ inline bool g_wp_on = false;
         // IndividualParameter is still null -- it replicates a beat after spawn (APalCharacter
         // has a CheckIndividualParameterReplicate timer).
         auto nearest_lucky_among(const std::vector<UObject*>& chars, double px, double py, double& out_wx,
-                                 double& out_wy, double& out_dist, int& rare, int& total) -> bool
+                                 double& out_wy, double& out_dist, int& rare, int& total,
+                                 std::vector<LiveCand>* all = nullptr) -> bool
         {
             total = static_cast<int>(chars.size());
             rare = 0;
@@ -4844,6 +4972,7 @@ inline bool g_wp_on = false;
                     continue;
                 }
                 const double d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+                add_live_item(all, c, d2);
                 if (!have || d2 < best_d2)
                 {
                     have = true;
@@ -4977,8 +5106,14 @@ inline bool g_wp_on = false;
         // players themselves), and Pals the game marks uncapturable or dead.
         // Every WILD, living Pal of the tracked species in the scanned character list (same
         // reads as nearest_uncaught_among below). `gone` gets the ones that are dead or owned.
+        // `others` gets the wild, living Pals of a species that can be a tell.
+        struct OtherPal
+        {
+            double x, y, z;
+            std::wstring species;
+        };
         auto gather_tracked(const std::vector<UObject*>& chars, std::vector<TrackHit>& live,
-                            std::vector<UObject*>& gone) -> void
+                            std::vector<UObject*>& gone, std::vector<OtherPal>& others) -> void
         {
             const SaveParamOffsets& off = save_param_offsets();
             if (off.character_id < 0 || g_track_pal.empty())
@@ -5008,8 +5143,17 @@ inline bool g_wp_on = false;
                     continue;
                 }
                 const FName id = *reinterpret_cast<const FName*>(save + off.character_id);
-                if (Collected::species_key(id.ToString()) != want)
+                std::wstring species = Collected::species_key(id.ToString());
+                if (species != want)
                 {
+                    Engine::ParamsIsRarePal other_dead{};
+                    double ox = 0, oy = 0, oz = 0;
+                    if (m_tell_species.contains(species) && is_wild(*indiv) &&
+                        !(Engine::call(*indiv, L"IsDead", other_dead) && other_dead.ReturnValue) &&
+                        Engine::actor_location(c, ox, oy, oz) && (ox != 0.0 || oy != 0.0))
+                    {
+                        others.push_back({ox, oy, oz, std::move(species)});
+                    }
                     continue;
                 }
                 Engine::ParamsIsRarePal dead{};
@@ -5029,7 +5173,7 @@ inline bool g_wp_on = false;
 
         auto nearest_uncaught_among(const std::vector<UObject*>& chars, UObject* ctx, double px, double py,
                                     double& out_wx, double& out_wy, double& out_dist, std::wstring& out_species,
-                                    int32_t& out_count) -> bool
+                                    int32_t& out_count, std::vector<LiveCand>* all = nullptr) -> bool
         {
             const SaveParamOffsets& off = save_param_offsets();
             if (!m_capture_ok || off.owner_uid < 0 || off.character_id < 0)
@@ -5103,6 +5247,7 @@ inline bool g_wp_on = false;
                     continue;
                 }
                 const double d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+                add_live_item(all, c, d2);
                 if (!have || d2 < best_d2)
                 {
                     have = true;
@@ -5168,7 +5313,7 @@ inline bool g_wp_on = false;
         // Nearest of `objs` to (px,py) in world units (no filter). Shared by the egg +
         // dungeon live scans; lucky uses nearest_lucky_among (rare filter).
         auto nearest_among(const std::vector<UObject*>& objs, double px, double py, double& out_wx,
-                           double& out_wy, double& out_dist) -> bool
+                           double& out_wy, double& out_dist, std::vector<LiveCand>* all = nullptr) -> bool
         {
             bool have = false;
             double best = 0.0;
@@ -5184,6 +5329,7 @@ inline bool g_wp_on = false;
                     continue;
                 }
                 const double d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+                add_live_item(all, o, d2);
                 if (!have || d2 < best)
                 {
                     have = true;
@@ -5436,18 +5582,106 @@ inline bool g_wp_on = false;
             }
         }
 
+        // Hide the marked points another Pal clearly came from, unless a tracked one is
+        // right there too. Kept hidden for as long as that Pal stays. Returns how many are new.
+        auto apply_tells(const std::vector<OtherPal>& others, const std::vector<TrackHit>& live, double px,
+                         double py, std::chrono::steady_clock::time_point now) -> size_t
+        {
+            if (others.empty() || m_track_areas.empty())
+            {
+                return 0;
+            }
+            // Only points around the player can have a loaded Pal next to them.
+            constexpr double kNear = 50000.0;   // 500 m
+            std::vector<SpawnTell::Point> pts;
+            for (const auto& p : m_spawn_pts)
+            {
+                if (std::abs(p.x - px) <= kNear && std::abs(p.y - py) <= kNear)
+                {
+                    pts.push_back(p);
+                }
+            }
+            size_t newly = 0;
+            std::wstring who;
+            for (const auto& o : others)
+            {
+                const int i = SpawnTell::owner(pts, o.x, o.y, o.z, [&](uint32_t area) {
+                    const auto it = m_area_species.find(area);
+                    return it != m_area_species.end() && it->second.contains(o.species);
+                });
+                ++m_tell_seen;
+                m_tell_unclear += i == SpawnTell::kUnclear ? 1 : 0;
+                if (i < 0)
+                {
+                    continue;   // not near a point that can spawn it, or could be either of two
+                }
+                ++m_tell_matched;
+                const SpawnTell::Point& p = pts[static_cast<size_t>(i)];
+                const auto area = m_track_areas.find(p.area);
+                if (area == m_track_areas.end() || area->second.contains(o.species) ||
+                    std::any_of(live.begin(), live.end(), [&](const TrackHit& h) {
+                        return std::hypot(h.x - p.x, h.y - p.y) < kTrackOccupiedUU;
+                    }))
+                {
+                    continue;   // not a marked point / comes with the tracked Pal / one is here
+                }
+                const uint64_t key = track_key(p.x, p.y);
+                if (m_track_cleared.insert_or_assign(key, now).second)
+                {
+                    ++newly;
+                    who = o.species;
+                }
+                m_track_told[key] = o.species;
+                m_track_reach.erase(key);
+            }
+            // How well the matching works, for tuning SpawnTell's distances: counts every
+            // look (about one a second per Pal), not different Pals.
+            if (now >= m_next_tell_log)
+            {
+                m_next_tell_log = now + std::chrono::seconds(60);
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone] spawn tells: {} looks at other Pals, {} matched to a point, {} unclear, "
+                        "{} not near one; {} point(s) hidden by them\n"),
+                    m_tell_seen, m_tell_matched, m_tell_unclear, m_tell_seen - m_tell_matched - m_tell_unclear,
+                    m_track_told.size());
+                m_tell_seen = m_tell_matched = m_tell_unclear = 0;
+            }
+            if (newly)
+            {
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone] tracked Pal '{}': {} spawn point(s) ruled out, another Pal spawned there "
+                        "(last: {}) -- hidden for 10 min ({} hidden)\n"),
+                    g_track_pal.c_str(), newly, who, m_track_cleared.size());
+            }
+            return newly;
+        }
+
         // One line per new sighting. A point hidden here moments ago = kTrackSettle may be
-        // too short.
+        // too short. One next to a point a tell hid = that tell may have been wrong.
         auto log_spotted(const TrackHit& h, double px, double py, std::chrono::steady_clock::time_point now) -> void
         {
             const double dist = std::hypot(h.x - px, h.y - py) / 100.0;
             long long hid_ms = -1;
             for (const auto& t : m_track_pts)
             {
-                const auto cit = m_track_cleared.find(track_key(t.x, t.y));
-                if (cit == m_track_cleared.end() || std::hypot(h.x - t.x, h.y - t.y) >= kTrackOccupiedUU)
+                const uint64_t key = track_key(t.x, t.y);
+                const auto cit = m_track_cleared.find(key);
+                const double off = std::hypot(h.x - t.x, h.y - t.y);
+                if (cit == m_track_cleared.end() || off >= kTrackOccupiedUU)
                 {
                     continue;
+                }
+                const auto told = m_track_told.find(key);
+                if (told != m_track_told.end())
+                {
+                    if (off <= SpawnTell::kReach)
+                    {
+                        Output::send<LogLevel::Default>(
+                            STR("[Lodestone] tracked Pal '{}' is {:.0f}m from a point ruled out by {} "
+                                "(wrong tell?)\n"),
+                            g_track_pal.c_str(), off / 100.0, told->second);
+                    }
+                    continue;   // not about kTrackSettle
                 }
                 const long long ms =
                     std::chrono::duration_cast<std::chrono::milliseconds>(now - cit->second).count();
@@ -5592,6 +5826,7 @@ inline bool g_wp_on = false;
                 }
                 const int layer = kLayerOf[kind];
                 LiveNearest ln{};
+                std::vector<LiveCand> near_items, near_bosses;
                 int rare = 0, total = 0;
                 if (kind == kLiveDungeon)
                 {
@@ -5605,14 +5840,16 @@ inline bool g_wp_on = false;
                     LiveNearest bn{};
                     if (is_layer_on(kDungeonLayer))
                     {
-                        ln.valid = nearest_among(caves, px, py, ln.wx, ln.wy, ln.dist);
+                        ln.valid = nearest_among(caves, px, py, ln.wx, ln.wy, ln.dist, &near_items);
                     }
                     if (is_layer_on(kBossDungeonLayer))
                     {
-                        bn.valid = nearest_among(bosses, px, py, bn.wx, bn.wy, bn.dist);
+                        bn.valid = nearest_among(bosses, px, py, bn.wx, bn.wy, bn.dist, &near_bosses);
                     }
                     m_live_nearest[kDungeonLayer] = ln;
                     m_live_nearest[kBossDungeonLayer] = bn;
+                    m_live_items[kDungeonLayer] = std::move(near_items);
+                    m_live_items[kBossDungeonLayer] = std::move(near_bosses);
                     continue;
                 }
                 if (!is_layer_on(layer))
@@ -5637,6 +5874,7 @@ inline bool g_wp_on = false;
                             continue;
                         }
                         const double d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+                        add_live_item(&near_items, o, d2);
                         if (!ln.valid || d2 < best)
                         {
                             ln.valid = true;
@@ -5652,13 +5890,14 @@ inline bool g_wp_on = false;
                 }
                 else if (kind == kLivePal)
                 {
-                    ln.valid = nearest_lucky_among(objs, px, py, ln.wx, ln.wy, ln.dist, rare, total);
+                    ln.valid = nearest_lucky_among(objs, px, py, ln.wx, ln.wy, ln.dist, rare, total, &near_items);
                 }
                 else
                 {
-                    ln.valid = nearest_among(objs, px, py, ln.wx, ln.wy, ln.dist);
+                    ln.valid = nearest_among(objs, px, py, ln.wx, ln.wy, ln.dist, &near_items);
                 }
                 m_live_nearest[layer] = ln;
+                m_live_items[layer] = std::move(near_items);
 
                 if (kind != kLivePal)
                 {
@@ -5668,13 +5907,15 @@ inline bool g_wp_on = false;
                 // still has fewer than CatchBelow of.
                 {
                     LiveNearest cn{};
+                    std::vector<LiveCand> near_catch;
                     if (is_layer_on(kCatchLayer))
                     {
                         UObject* const pc = live_mm_pc();
                         refresh_capture_counts(pc);
                         std::wstring species;
                         int32_t count = 0;
-                        cn.valid = pc && nearest_uncaught_among(objs, pc, px, py, cn.wx, cn.wy, cn.dist, species, count);
+                        cn.valid = pc && nearest_uncaught_among(objs, pc, px, py, cn.wx, cn.wy, cn.dist, species, count,
+                                                                &near_catch);
                         // Say which one, when the target changes -- the compass shows a
                         // sphere and a distance, not a name. At most one line per 15 s.
                         if (cn.valid && species != m_catch_species && now >= m_next_catch_log)
@@ -5687,6 +5928,7 @@ inline bool g_wp_on = false;
                         }
                     }
                     m_live_nearest[kCatchLayer] = cn;
+                    m_live_items[kCatchLayer] = std::move(near_catch);
                 }
                 // Track-one-Pal, live: a real one, seen now or lately, beats every spawn point
                 // at any distance; reached points with none there are hidden for kTrackForget
@@ -5698,8 +5940,11 @@ inline bool g_wp_on = false;
                     {
                         std::vector<TrackHit> live;
                         std::vector<UObject*> gone;
-                        gather_tracked(objs, live, gone);
+                        std::vector<OtherPal> others;
+                        reset_cleared_if_retargeted();
+                        gather_tracked(objs, live, gone, others);
                         update_sights(live, gone, px, py, pz, pal_walk_at, now);
+                        const size_t told = apply_tells(others, live, px, py, now);
                         size_t newly = 0;
                         for (const auto& t : m_track_pts)
                         {
@@ -5750,7 +5995,7 @@ inline bool g_wp_on = false;
                             tn.has_z = true;
                             tn.dist = pick_d;
                         }
-                        if (newly || target != m_track_kind)
+                        if (newly || told || target != m_track_kind)
                         {
                             m_next_compass_recompute = {};   // show the new target now, not in up to 1 s
                         }
@@ -5819,6 +6064,55 @@ inline bool g_wp_on = false;
             }
         }
 
+        // The species (Pals and humans) one DT_PalWildSpawner row spawns.
+        static auto add_row_species(const uint8_t* row, std::unordered_set<std::wstring>& out) -> void
+        {
+            for (size_t off : {size_t{0x24}, size_t{0x2C}, size_t{0x44}, size_t{0x4C}, size_t{0x64}, size_t{0x6C}})
+            {
+                const auto* fn = reinterpret_cast<const FName*>(row + off);   // Pal_n / NPC_n
+                if (!fn->GetComparisonIndex().IsNone())
+                {
+                    out.insert(Collected::species_key(fn->ToString()));
+                }
+            }
+        }
+
+        // m_spawn_pts + m_area_species, once: the tables never change while playing.
+        auto build_spawn_tables(UDataTable* placement, UDataTable* wild) -> void
+        {
+            if (!m_spawn_pts.empty() && !m_area_species.empty())
+            {
+                return;
+            }
+            m_spawn_pts.clear();
+            m_area_species.clear();
+            for (auto& kv : wild->GetRowMap())
+            {
+                if (const uint8_t* row = kv.Value)
+                {
+                    add_row_species(row, m_area_species[*reinterpret_cast<const uint32_t*>(row + 0x10)]);
+                }
+            }
+            for (auto& kv : placement->GetRowMap())
+            {
+                const uint8_t* row = kv.Value;
+                if (!row)
+                {
+                    continue;
+                }
+                const uint32_t area = *reinterpret_cast<const uint32_t*>(row + 0x18);
+                const double x = *reinterpret_cast<const double*>(row + 0x28);
+                const double y = *reinterpret_cast<const double*>(row + 0x30);
+                const double z = *reinterpret_cast<const double*>(row + 0x38);
+                if (z >= -15000.0 && (x != 0.0 || y != 0.0) && m_area_species.contains(area))
+                {
+                    m_spawn_pts.push_back({x, y, z, area});
+                }
+            }
+            Output::send<LogLevel::Default>(STR("[Lodestone] spawn points: {} in {} areas\n"), m_spawn_pts.size(),
+                                            m_area_species.size());
+        }
+
         auto place_tracked_pal(UClass* image_class) -> size_t
         {
             if (g_track_pal.empty() || !m_calibration)
@@ -5827,10 +6121,14 @@ inline bool g_wp_on = false;
             }
             UDataTable* placement = nullptr;
             UDataTable* wild = nullptr;
+            reset_cleared_if_retargeted();
+            m_track_areas.clear();
+            m_tell_species.clear();
             if (!spawner_tables(placement, wild))
             {
                 return 0;
             }
+            build_spawn_tables(placement, wild);
             // Match on FName ComparisonIndex (the 4-byte name id at offset 0 of every
             // FName -- stable regardless of the FName layout; Pal/Spawner names carry
             // Number 0, so the index alone identifies them). FNAME_Find: never mint a
@@ -5849,6 +6147,7 @@ inline bool g_wp_on = false;
                 bool day = false, night = false, anytime = false;
             };
             std::unordered_map<uint32_t, AreaStat> areas;
+            std::unordered_map<uint32_t, std::unordered_set<std::wstring>> with_it;   // species in the Pal's own rows
             for (auto& kv : wild->GetRowMap())
             {
                 uint8_t* row = kv.Value;
@@ -5867,6 +6166,7 @@ inline bool g_wp_on = false;
                     {
                         a.mine += wd;
                         ++a.mine_rows;
+                        add_row_species(row, with_it[*reinterpret_cast<uint32_t*>(row + 0x10)]);
                         const uint8_t t = row[0x20];   // OnlyTime
                         (t == 1 ? a.day : t == 2 ? a.night : a.anytime) = true;
                         break;
@@ -5943,6 +6243,14 @@ inline bool g_wp_on = false;
                 {
                     ++kept_areas;
                     pts.insert(pts.end(), v.begin(), v.end());
+                    const auto& with = m_track_areas[k] = with_it[k];
+                    for (const auto& sp : m_area_species[k])
+                    {
+                        if (!with.contains(sp))
+                        {
+                            m_tell_species.insert(sp);
+                        }
+                    }
                     any_day |= a.day;
                     any_night |= a.night;
                     any_time |= a.anytime;
@@ -6727,7 +7035,7 @@ inline bool g_wp_on = false;
                 Output::send<LogLevel::Warning>(STR("[Lodestone] player probe: no player position\n"));
                 return;
             }
-            compute_nearest(px, py);
+            compute_nearest(px, py, pz);
             if (m_track_kind != TrackSpawn)
             {
                 overlay_tracked_pal(px, py);   // a real one, not the nearest spawn-point dot
@@ -6773,7 +7081,7 @@ inline bool g_wp_on = false;
         // via base_hidden, so the readout means "nearest one you still need"; and
         // off-map points are already filtered. Cost is one pass over ~7.6k dots on
         // map open, next to a ~140ms placement -- not worth a spatial index.
-        auto compute_nearest(double px, double py) -> void
+        auto compute_nearest(double px, double py, double pz) -> void
         {
             m_nearest.clear();
             m_have_player = false;
@@ -6786,6 +7094,11 @@ inline bool g_wp_on = false;
             // then "north" in world coords is not up on screen. Canvas +y is down
             // (UMG), hence the negation.
             const auto pc = m_calibration->transform.apply(px, py);
+            const auto bearing = [&](double wx, double wy) -> double {
+                const auto q = m_calibration->transform.apply(wx, wy);
+                const double deg = std::atan2(q.x - pc.x, -(q.y - pc.y)) * 180.0 / 3.14159265358979323846;
+                return deg < 0.0 ? deg + 360.0 : deg;
+            };
             const size_t placed = std::min(m_emit_cursor, m_dots.size());
             for (size_t i = 0; i < placed; ++i)
             {
@@ -6802,18 +7115,57 @@ inline bool g_wp_on = false;
                 {
                     continue;
                 }
-                const auto q = m_calibration->transform.apply(d.wx, d.wy);
-                double deg = std::atan2(q.x - pc.x, -(q.y - pc.y)) * 180.0 / 3.14159265358979323846;
-                if (deg < 0.0)
-                {
-                    deg += 360.0;
-                }
-                Nearest nn{dist, deg, d.wx, d.wy, d.icon, d.color};
+                Nearest nn{dist, bearing(d.wx, d.wy), d.wx, d.wy, d.icon, d.color};
                 if (d.layer_id == kEffigyLayer)
                 {
                     nn.has_z = effigy_z(d.wx, d.wy, nn.wz);
                 }
                 m_nearest[d.layer_id] = nn;
+            }
+            // Inside a dungeon: the pool has no underground points (place_dots), so take the
+            // nearest one in here with the player. It replaces a pick on the surface above.
+            if (pz < WorldItems::kUndergroundZ)
+            {
+                constexpr double kInHere = 30000.0;   // 300 m
+                for (size_t l = 0; l < std::size(Data::kLayers); ++l)
+                {
+                    const auto& layer = Data::kLayers[l];
+                    const int id = static_cast<int>(l);
+                    if (!is_layer_on(id))
+                    {
+                        continue;
+                    }
+                    double best = kInHere;
+                    size_t hit = layer.count;
+                    for (size_t i = 0; i < layer.count; ++i)
+                    {
+                        const int32_t z = Data::kLayerZ[l].z[i];
+                        if (!WorldItems::underground(z) || !WorldItems::reachable(z, pz))
+                        {
+                            continue;
+                        }
+                        const double dx = layer.points[i].x - px, dy = layer.points[i].y - py, dz = z - pz;
+                        const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (dist < best)
+                        {
+                            best = dist;
+                            hit = i;
+                        }
+                    }
+                    if (hit < layer.count)
+                    {
+                        const double wx = layer.points[hit].x, wy = layer.points[hit].y;
+                        m_nearest[id] = Nearest{best,
+                                                bearing(wx, wy),
+                                                wx,
+                                                wy,
+                                                layer.icon,
+                                                {Style::srgb8(layer.r), Style::srgb8(layer.g), Style::srgb8(layer.b),
+                                                 layer.a / 255.0f},
+                                                static_cast<double>(Data::kLayerZ[l].z[hit]),
+                                                true};
+                    }
+                }
             }
             m_have_player = true;
         }
@@ -7128,6 +7480,10 @@ inline bool g_wp_on = false;
                                                   Style::srgb8(layer.b), layer.a / 255.0f};
                 for (size_t i = 0; i < layer.count; ++i)
                 {
+                    if (WorldItems::underground(Data::kLayerZ[this_layer].z[i]))
+                    {
+                        continue;   // inside a dungeon: a pin here would point at nothing
+                    }
                     const auto pos = project(layer.points[i].x, layer.points[i].y);
                     if (pos.x != pos.x || pos.x < -2000 || pos.x > 6000 || pos.y < -2000 || pos.y > 6000)
                     {
@@ -7261,7 +7617,7 @@ inline bool g_wp_on = false;
             const size_t note_hidden = place_collectables(
                 std::size(Data::kNotes),
                 [](size_t i) { return std::pair<int, int>{Data::kNotes[i].x, Data::kNotes[i].y}; },
-                [](size_t i) { return std::wstring(Data::kNotes[i].row); },
+                [](size_t i) { return Collected::fold(Data::kNotes[i].row); },
                 {1.0f, 1.0f, 1.0f, 1.0f}, Data::kNoteIcon, 16.0, kNoteLayer, {}, {}, &kNoteBacking, 24.0,
                 2.5, &kNoteBorder);
             Output::send<LogLevel::Default>(
@@ -7612,10 +7968,6 @@ inline bool g_wp_on = false;
         // the game thread published and never walks the object array to find one.
         auto refresh_collected_closed() -> void
         {
-            if (m_guid_dots.empty())
-            {
-                return;   // pool not built yet: needs the map opened once
-            }
             const auto now = std::chrono::steady_clock::now();
             if (now < m_next_collected_poll)
             {
@@ -7628,12 +7980,22 @@ inline bool g_wp_on = false;
                 return;
             }
             std::unordered_set<std::wstring> collected;
-            if (!Collected::gather(collected, ctx) || collected.size() == m_collected_seen)
+            if (!Collected::gather(collected, ctx))
             {
-                return;   // unreadable, or nothing picked up since last look
+                return;   // unreadable
             }
-            const bool first = m_collected_seen == SIZE_MAX;
-            m_collected_seen = collected.size();
+            if (m_guid_dots.empty())
+            {
+                // No pool until the map is opened once; the in-world markers need the set now.
+                m_collected = std::move(collected);
+                m_collected_known = true;
+                return;
+            }
+            if (m_collected_applied && collected == m_collected)
+            {
+                return;   // nothing picked up since last look
+            }
+            const bool first = !m_collected_applied;
             size_t hidden = 0;
             for (const auto& gd : m_guid_dots)
             {
@@ -9083,7 +9445,7 @@ inline bool g_wp_on = false;
         // A full-screen canvas on the HUD; each target's 3-D point is projected with UMG's
         // own WidgetLayoutLibrary::ProjectWorldLocationToWidgetPosition every frame, so the
         // icon sits on the spot (height included). Behind the camera = hidden (the compass
-        // covers that). Slot 0 = tracked Pal, 1 = nearest effigy.
+        // covers that). Slot 0 = tracked Pal, the rest = nearby items (refresh_world_items).
         struct ParamsProjectToWidget
         {
             UObject* PlayerController{};       // 0x00
@@ -9099,14 +9461,53 @@ inline bool g_wp_on = false;
             UObject* label = nullptr;
             UObject* label_slot = nullptr;
             const wchar_t* cur_icon = nullptr;
-            bool styled = false;
+            Engine::FLinearColor_ cur_color{};
+            bool drawn = false;    // the brush shows cur_icon / cur_color
+            bool styled = false;   // ... with its texture (else a plain disc, retried)
+            std::chrono::steady_clock::time_point next_style{};
             std::wstring cur_text;
             bool shown = false;
+            bool label_shown = false;
+            UObject* halo = nullptr;       // tracked Pal only: the glow behind a real one
+            UObject* halo_slot = nullptr;
+            bool halo_shown = false;
+            int cur_kind = -2;             // kind the colours were set for (-2 = not set yet)
+            double size = 0.0;             // icon size last pushed
+            UObject* arrow = nullptr;      // shown only while the marker is on the ring
+            UObject* arrow_slot = nullptr;
+            bool arrow_styled = false;
+            bool arrow_shown = false;
+            float sx = 0.0f, sy = 0.0f;    // last position, arrow angle and place pushed
+            double angle = 0.0;
+            bool off = false;
+            uint64_t key = 0;      // the item in this slot (0 = free)
         };
         UObject* m_wm_canvas = nullptr;
         int32_t m_wm_canvas_idx = -1;
         std::wstring m_wm_root_name;
-        WorldMark m_wm[2];
+        static constexpr double kArrowPx = 20.0;
+        static constexpr double kHaloPx = 76.0;
+        static constexpr Engine::FLinearColor_ kArrowColor{1.0f, 0.82f, 0.15f, 1.0f};
+        // How the tracked Pal's marker looks, so a real one cannot be taken for a spot where
+        // one might spawn (Kenny 11-29: "some red flashing or something"). kind = its
+        // TrackKind; -1 = any other marker.
+        static auto kind_color(int kind, const Engine::FLinearColor_& other) -> Engine::FLinearColor_
+        {
+            return kind == TrackLive         ? Engine::FLinearColor_{1.0f, 0.10f, 0.06f, 1.0f}
+                   : kind == TrackRemembered ? Engine::FLinearColor_{1.0f, 0.50f, 0.08f, 1.0f}
+                                             : other;
+        }
+        // 0..1 and back once a second, smoothly.
+        static auto pulse(std::chrono::steady_clock::time_point now) -> double
+        {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            return 0.5 - 0.5 * std::cos(static_cast<double>(ms % 1000) / 1000.0 * 2.0 * OffScreen::kPi);
+        }
+        size_t m_wm_arrows = 0;   // markers on the ring right now
+        WorldMark m_wm[1 + kWorldItemSlots];
+        std::vector<WorldItems::Item> m_world_items;   // what the item slots show
+        std::chrono::steady_clock::time_point m_next_world_items{};
+        std::chrono::steady_clock::time_point m_next_world_items_log{};
         std::chrono::steady_clock::time_point m_next_wm_scan{};
         UObject* m_wll = nullptr;   // Default__WidgetLayoutLibrary
         int m_wll_ok = -1;          // -1 unchecked, 0 layout mismatch (never call), 1 ok
@@ -9197,6 +9598,16 @@ inline bool g_wp_on = false;
             };
             for (auto& m : m_wm)
             {
+                if (&m == &m_wm[0])
+                {
+                    FStaticConstructObjectParameters hp{image_class, m_wm_canvas};
+                    m.halo = UObjectGlobals::StaticConstructObject(hp);
+                    m.halo_slot = m.halo ? add_child(m.halo, 0.5, 0.5) : nullptr;
+                    if (m.halo_slot)
+                    {
+                        Style::make_round(m.halo, kHaloPx / 2.0);
+                    }
+                }
                 FStaticConstructObjectParameters ip{image_class, m_wm_canvas};
                 m.icon = UObjectGlobals::StaticConstructObject(ip);
                 m.icon_slot = m.icon ? add_child(m.icon, 0.5, 1.0) : nullptr;   // bottom tip on the spot
@@ -9212,7 +9623,10 @@ inline bool g_wp_on = false;
                     Engine::ParamsSetRenderScale rs{{0.6, 0.6}};
                     Engine::call(m.label, L"SetRenderScale", rs);
                 }
-                for (UObject* w : {m.icon, m.label})
+                FStaticConstructObjectParameters ap{image_class, m_wm_canvas};
+                m.arrow = UObjectGlobals::StaticConstructObject(ap);
+                m.arrow_slot = m.arrow ? add_child(m.arrow, 0.5, 0.5) : nullptr;
+                for (UObject* w : {m.icon, m.label, m.arrow, m.halo})
                 {
                     if (w)
                     {
@@ -9231,7 +9645,7 @@ inline bool g_wp_on = false;
             {
                 return;
             }
-            for (UObject* w : {m.icon, m.label})
+            for (UObject* w : {m.icon, m.label, m.arrow, m.halo})
             {
                 if (w)
                 {
@@ -9240,6 +9654,483 @@ inline bool g_wp_on = false;
                 }
             }
             m.shown = false;
+            m.label_shown = false;
+            m.arrow_shown = false;
+            m.halo_shown = false;
+        }
+
+        static auto world_item_name(int id) -> std::wstring
+        {
+            if (id >= 0 && static_cast<size_t>(id) < std::size(Data::kLayers))
+            {
+                return Data::kLayers[id].display;
+            }
+            switch (id)
+            {
+            case kEffigyLayer: return L"Effigy";
+            case kNoteLayer: return L"Note";
+            case kEggLayer: return L"Egg";
+            case kFastTravelLayer: return L"Fast Travel";
+            case kTowerLayer: return L"Syndicate Tower";
+            case kSealedLayer: return L"Sealed Realm";
+            case kDungeonLayer: return L"Dungeon";
+            case kBossDungeonLayer: return L"Boss Dungeon";
+            case kSchematicLayer: return L"Schematic";
+            case kLuckyLayer: return L"Lucky Pal";
+            case kCatchLayer: return L"Pal to catch";
+            default: return layer_key(id);
+            }
+        }
+
+        // Rebuild m_world_items (4 times a second): everything on a layer that is on and
+        // close enough. Needs no map open, except fast travel / towers / sealed realms,
+        // which are only known from the map's own points. Returns true when rebuilt.
+        auto refresh_world_items(double px, double py, double pz) -> bool
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < m_next_world_items)
+            {
+                return false;
+            }
+            m_next_world_items = now + std::chrono::milliseconds(250);
+            const double item_r = g_world_item_range * 100.0;
+            const double find_r = g_world_marker_range * 100.0;   // effigies + notes
+            std::vector<WorldItems::Item> items;
+            auto add = [&](int layer, uint64_t key, double x, double y, double z, bool has_z, const wchar_t* icon,
+                           const Engine::FLinearColor_& c, double range) {
+                WorldItems::Item it{layer, key, x, y, z, has_z, icon, c.R, c.G, c.B, c.A};
+                it.dist = WorldItems::distance(it, px, py, pz);
+                if (it.dist <= range)
+                {
+                    items.push_back(it);
+                }
+            };
+            auto near_xy = [&](double x, double y, double range) {
+                return std::abs(x - px) <= range && std::abs(y - py) <= range;
+            };
+            // Same spot on two layers = two items. Never 0, which means a free slot.
+            auto spot_key = [](int layer, double x, double y) {
+                return (track_key(x, y) * 0x9E3779B97F4A7C15ull + static_cast<uint64_t>(layer) + 1) | 1ull;
+            };
+
+            static_assert(std::size(Data::kLayerZ) == std::size(Data::kLayers));
+            static_assert(std::size(Data::kNoteZ) == std::size(Data::kNotes));
+            for (size_t l = 0; item_r > 0.0 && l < std::size(Data::kLayers); ++l)
+            {
+                const auto& layer = Data::kLayers[l];
+                const int id = static_cast<int>(l);
+                if (!is_layer_on(id) || Data::kLayerZ[l].count != layer.count)
+                {
+                    continue;
+                }
+                const Engine::FLinearColor_ color{Style::srgb8(layer.r), Style::srgb8(layer.g),
+                                                  Style::srgb8(layer.b), 1.0f};
+                for (size_t i = 0; i < layer.count; ++i)
+                {
+                    const double x = layer.points[i].x, y = layer.points[i].y;
+                    if (near_xy(x, y, item_r))
+                    {
+                        const int32_t z = Data::kLayerZ[l].z[i];
+                        add(id, spot_key(id, x, y), x, y, z, z != INT32_MIN, layer.icon, color, item_r);
+                    }
+                }
+            }
+            // Effigies + notes not collected yet. Unknown = none: a marker on one already
+            // taken sends you looking for something that is not there.
+            if (m_collected_known && is_layer_on(kEffigyLayer))
+            {
+                for (size_t i = 0; i < std::size(Data::kEffigies); ++i)
+                {
+                    const auto& e = Data::kEffigies[i];
+                    const int type = i < Data::kEffigyTypeCount ? Data::kEffigyType[i] : 0;
+                    if (!near_xy(e.x, e.y, find_r) ||
+                        (g_track_relic >= 0 && (i >= Data::kEffigyTypeCount || type != g_track_relic)) ||
+                        m_collected.contains(Collected::guid_key(e.guid)))
+                    {
+                        continue;
+                    }
+                    const wchar_t* icon =
+                        (type >= 0 && type < Data::kRelicTypeCount) ? Data::kRelicTypeIcon[type] : Data::kEffigyIcon;
+                    const int32_t z = Data::kEffigyZ[i];
+                    add(kEffigyLayer, spot_key(kEffigyLayer, e.x, e.y), e.x, e.y, z, z != INT32_MIN, icon,
+                        {0.35f, 1.0f, 0.20f, 1.0f}, find_r);
+                }
+            }
+            if (m_collected_known && is_layer_on(kNoteLayer))
+            {
+                for (size_t i = 0; i < std::size(Data::kNotes); ++i)
+                {
+                    const auto& n = Data::kNotes[i];
+                    if (!near_xy(n.x, n.y, find_r) || m_collected.contains(Collected::fold(n.row)))
+                    {
+                        continue;
+                    }
+                    const int32_t z = Data::kNoteZ[i];
+                    add(kNoteLayer, spot_key(kNoteLayer, n.x, n.y), n.x, n.y, z, z != INT32_MIN, Data::kNoteIcon,
+                        {1.0f, 1.0f, 1.0f, 1.0f}, find_r);
+                }
+            }
+            if (item_r > 0.0)
+            {
+                // Fast travel / towers / sealed realms: from the last map open.
+                const size_t pooled = std::min(m_emit_cursor, m_dots.size());
+                for (size_t i = 0; i < pooled; ++i)
+                {
+                    const Dot& d = m_dots[i];
+                    if ((d.layer_id != kFastTravelLayer && d.layer_id != kTowerLayer && d.layer_id != kSealedLayer) ||
+                        d.base_hidden || !is_layer_on(d.layer_id) || !near_xy(d.wx, d.wy, item_r))
+                    {
+                        continue;
+                    }
+                    const auto z = m_poi_z.find(track_key(d.wx, d.wy));
+                    const bool has_z = z != m_poi_z.end();
+                    add(d.layer_id, spot_key(d.layer_id, d.wx, d.wy), d.wx, d.wy, has_z ? z->second : 0.0, has_z,
+                        d.icon, d.color, item_r);
+                }
+                struct LiveLayer
+                {
+                    int layer;
+                    const wchar_t* icon;
+                    Engine::FLinearColor_ color;
+                };
+                static const LiveLayer kLive[] = {
+                    {kEggLayer, Data::kEggIcon, {1.0f, 0.82f, 0.15f, 1.0f}},
+                    {kDungeonLayer, kDungeonIcon, kDungeonColor},
+                    {kBossDungeonLayer, kBossDungeonIcon, kBossDungeonColor},
+                    {kSchematicLayer, kSchematicIcon, kSchematicColor},
+                    {kLuckyLayer, kLuckyIcon, kLuckyColor},
+                    {kCatchLayer, kCatchIcon, kCatchColor},
+                };
+                for (const auto& ll : kLive)
+                {
+                    const auto found = m_live_items.find(ll.layer);
+                    if (found == m_live_items.end() || !is_layer_on(ll.layer))
+                    {
+                        continue;
+                    }
+                    for (const auto& c : found->second)
+                    {
+                        double x = 0, y = 0, z = 0;
+                        if (!slot_live(c.obj, c.idx) || !Engine::actor_location(c.obj, x, y, z) ||
+                            (x == 0.0 && y == 0.0))
+                        {
+                            continue;
+                        }
+                        // By actor, not position: a Pal walks.
+                        const uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.obj)) * 31 +
+                                              static_cast<uint64_t>(ll.layer)) | 1ull;
+                        add(ll.layer, key, x, y, z, true, ll.icon, ll.color, item_r);
+                    }
+                }
+            }
+            const size_t in_range = items.size();
+            m_world_items = WorldItems::pick(std::move(items), static_cast<size_t>(g_world_item_max),
+                                             static_cast<size_t>(kWorldItemPerLayer));
+            if (in_range > 0 && now >= m_next_world_items_log)
+            {
+                m_next_world_items_log = now + std::chrono::seconds(60);
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone] world items: {} in range, {} shown ({} markers out of view with an arrow), nearest {} "
+                        "{:.0f}m (took {}us)\n"),
+                    in_range, m_world_items.size(), m_wm_arrows, layer_key(m_world_items.front().layer),
+                    m_world_items.front().dist / 100.0,
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - now)
+                        .count());
+            }
+            return true;
+        }
+
+        // One marker to show this frame, and where place_world_marks put it.
+        struct MarkReq
+        {
+            WorldMark* m;
+            const wchar_t* icon;
+            Engine::FLinearColor_ color;
+            double wx, wy, wz;     // no known height = the player's: right direction, no up/down
+            std::wstring name;     // empty = no label while it is in view
+            bool first;            // the tracked Pal: never the one without an arrow
+            int kind = -1;         // the tracked Pal's TrackKind (see kind_color)
+            double dist = 0.0;
+            bool show = false;
+            bool off = false;      // out of view: on the ring, with an arrow
+            double x = 0.0, y = 0.0;
+            double angle = 0.0;    // where the arrow points (see OffScreen)
+        };
+
+        // On its spot when that is in view, else on the ring (nearest WorldArrowMax).
+        auto place_world_marks(std::vector<MarkReq>& reqs, UObject* pc, double px, double py, double pz,
+                               double yaw, bool has_yaw) -> void
+        {
+            const bool know_screen = m_vp_w > 1.0 && m_vp_h > 1.0;
+            std::vector<size_t> off;
+            for (size_t i = 0; i < reqs.size(); ++i)
+            {
+                MarkReq& r = reqs[i];
+                const double dx = r.wx - px, dy = r.wy - py, dz = r.wz - pz;
+                r.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                // Aim a little above the point: spawn points sit on the ground, effigies at their base.
+                ParamsProjectToWidget pp{pc, {r.wx, r.wy, r.wz + 120.0}, {}, false, false};
+                const bool ahead = Engine::call(m_wll, L"ProjectWorldLocationToWidgetPosition", pp) && pp.ReturnValue;
+                r.x = pp.ScreenPosition.X;
+                r.y = pp.ScreenPosition.Y;
+                if (ahead && (!know_screen || OffScreen::in_view(r.x, r.y, m_vp_w, m_vp_h)))
+                {
+                    r.show = true;
+                    continue;
+                }
+                if (know_screen && (ahead || has_yaw))
+                {
+                    r.angle = ahead ? OffScreen::toward(r.x, r.y, m_vp_w, m_vp_h) : OffScreen::turn(dx, dy, yaw);
+                    off.push_back(i);
+                }
+            }
+            std::stable_sort(off.begin(), off.end(), [&](size_t a, size_t b) {
+                return reqs[a].first != reqs[b].first ? reqs[a].first : reqs[a].dist < reqs[b].dist;
+            });
+            off.resize(std::min(off.size(), static_cast<size_t>(g_world_arrow_max)));
+            // Slot order, not distance, so two in the same direction do not trade places.
+            std::sort(off.begin(), off.end());
+            std::vector<double> angles;
+            for (size_t i : off)
+            {
+                angles.push_back(reqs[i].angle);
+            }
+            angles = OffScreen::spread(angles, OffScreen::kSeparation);
+            for (size_t k = 0; k < off.size(); ++k)
+            {
+                MarkReq& r = reqs[off[k]];
+                const auto at = OffScreen::ring(angles[k], m_vp_w, m_vp_h);
+                r.x = at.x;
+                r.y = at.y;
+                r.show = r.off = true;
+            }
+            m_wm_arrows = off.size();
+        }
+
+        auto draw_world_mark(const MarkReq& r, double pz) -> void
+        {
+            WorldMark& m = *r.m;
+            if (!m.icon_slot || !r.show)
+            {
+                hide_world_mark(m);
+                return;
+            }
+            const double isz = r.kind == TrackLive         ? 48.0
+                               : r.kind == TrackRemembered ? 40.0
+                               : r.kind == TrackSpawn      ? 28.0
+                                                           : 34.0;
+            const wchar_t* const icon = r.icon;
+            const Engine::FLinearColor_ color = r.color;
+            const auto now = std::chrono::steady_clock::now();
+            const bool resized = m.size != isz;
+            m.size = isz;
+            const bool same = !resized && m.drawn && m.cur_icon == icon && m.cur_color.R == color.R &&
+                              m.cur_color.G == color.G && m.cur_color.B == color.B;
+            if (!same || (icon && !m.styled && now >= m.next_style))
+            {
+                const bool glyph = icon && Style::icon_is_glyph(icon) && !Style::icon_is_framed(icon);
+                UObject* tex =
+                    (icon && m_icons_ready.load(std::memory_order_acquire)) ? layer_texture(icon) : nullptr;
+                if (tex)
+                {
+                    Engine::ParamsSetBrushFromTexture b{tex, false};
+                    Engine::call(m.icon, L"SetBrushFromTexture", b);
+                    Style::make_image(m.icon, isz);
+                    Engine::ParamsSetColorAndOpacity c{glyph ? color : Engine::FLinearColor_{1.0f, 1.0f, 1.0f, 1.0f}};
+                    Engine::call(m.icon, L"SetColorAndOpacity", c);
+                }
+                else
+                {
+                    Engine::ParamsSetBrushResourceObject none{nullptr};
+                    Engine::call(m.icon, L"SetBrushResourceObject", none);
+                    Style::make_round(m.icon, isz / 2.0);
+                    Engine::ParamsSetColorAndOpacity c{color};
+                    Engine::call(m.icon, L"SetColorAndOpacity", c);
+                }
+                m.cur_icon = icon;
+                m.cur_color = color;
+                m.drawn = true;
+                m.styled = tex != nullptr;
+                m.next_style = now + std::chrono::seconds(1);   // texture not loaded yet: try again
+            }
+            // The slot's point is the icon's bottom edge: on the ring, centre it instead.
+            const float sx = static_cast<float>(r.x);
+            const float sy = static_cast<float>(r.off ? r.y + isz / 2.0 : r.y);
+            const bool moved = !m.shown || resized || std::abs(sx - m.sx) >= 0.5f || std::abs(sy - m.sy) >= 0.5f ||
+                               r.off != m.off;
+            if (moved)
+            {
+                Engine::ParamsSetOffsets io{sx, sy, static_cast<float>(isz), static_cast<float>(isz)};
+                Engine::call(m.icon_slot, L"SetOffsets", io);
+            }
+            if (m.cur_kind != r.kind)
+            {
+                m.cur_kind = r.kind;
+                Engine::ParamsSetRenderOpacity ro{r.kind == TrackSpawn ? 0.6f : 1.0f};   // only a maybe
+                Engine::call(m.icon, L"SetRenderOpacity", ro);
+                if (m.label)
+                {
+                    Engine::ParamsSetTextColor tc{kind_color(r.kind, {1.0f, 1.0f, 1.0f, 0.95f}), 0};
+                    Engine::call(m.label, L"SetColorAndOpacity", tc);
+                }
+                if (m.arrow && m.arrow_styled)
+                {
+                    Engine::ParamsSetColorAndOpacity ac{kind_color(r.kind, kArrowColor)};
+                    Engine::call(m.arrow, L"SetColorAndOpacity", ac);
+                }
+                if (m.halo)
+                {
+                    Engine::ParamsSetColorAndOpacity hc{kind_color(r.kind, kArrowColor)};
+                    Engine::call(m.halo, L"SetColorAndOpacity", hc);
+                    // A steady glow for "last seen"; a real one's pulse overwrites both below.
+                    Engine::ParamsSetRenderOpacity ho{0.35f};
+                    Engine::call(m.halo, L"SetRenderOpacity", ho);
+                    Engine::ParamsSetRenderScale hs{{0.8, 0.8}};
+                    Engine::call(m.halo, L"SetRenderScale", hs);
+                }
+            }
+            const bool want_halo = m.halo_slot && (r.kind == TrackLive || r.kind == TrackRemembered);
+            if (want_halo)
+            {
+                if (moved || !m.halo_shown)
+                {
+                    Engine::ParamsSetOffsets ho{sx, sy - static_cast<float>(isz / 2.0), static_cast<float>(kHaloPx),
+                                                static_cast<float>(kHaloPx)};
+                    Engine::call(m.halo_slot, L"SetOffsets", ho);
+                }
+                if (r.kind == TrackLive)
+                {
+                    const double p = pulse(now);
+                    Engine::ParamsSetRenderOpacity ho{static_cast<float>(0.2 + 0.55 * p)};
+                    Engine::call(m.halo, L"SetRenderOpacity", ho);
+                    Engine::ParamsSetRenderScale hs{{0.8 + 0.2 * p, 0.8 + 0.2 * p}};
+                    Engine::call(m.halo, L"SetRenderScale", hs);
+                }
+            }
+            if (m.halo && want_halo != m.halo_shown)
+            {
+                Engine::ParamsSetVisibility v{want_halo ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
+                Engine::call(m.halo, L"SetVisibility", v);
+                m.halo_shown = want_halo;
+            }
+            // In view: name + distance for the nearest of its layer. On the ring: always the
+            // distance, and the name only for the tracked Pal.
+            const bool want_label = m.label_slot && (r.off || !r.name.empty());
+            if (want_label)
+            {
+                const double dz = r.wz - pz;
+                std::wstring text;
+                if (!r.name.empty() && (!r.off || r.first))
+                {
+                    text = r.name + L"  ";
+                }
+                wchar_t buf[32];
+                std::swprintf(buf, std::size(buf), L"%.0fm", r.dist / 100.0);
+                text += buf;
+                if (std::abs(dz) >= 800.0)
+                {
+                    std::swprintf(buf, std::size(buf), dz > 0 ? L"  (%.0fm up)" : L"  (%.0fm down)",
+                                  std::abs(dz) / 100.0);
+                    text += buf;
+                }
+                if (text != m.cur_text)
+                {
+                    Engine::ParamsSetText st{FText(text.c_str())};
+                    Engine::call(m.label, L"SetText", st);
+                    m.cur_text = text;
+                }
+                if (moved || !m.label_shown)
+                {
+                    // Under the icon, or over it when the arrow points down.
+                    const bool over = r.off && std::cos(r.angle * OffScreen::kPi / 180.0) < -0.2;
+                    Engine::ParamsSetOffsets lo{sx, over ? sy - static_cast<float>(isz) - 28.0f : sy + 2.0f, 320.0f,
+                                                30.0f};
+                    Engine::call(m.label_slot, L"SetOffsets", lo);
+                }
+            }
+            bool want_arrow = r.off && m.arrow_slot;
+            if (want_arrow && !m.arrow_styled)
+            {
+                UObject* tex =
+                    m_icons_ready.load(std::memory_order_acquire) ? layer_texture(L"T_icon_map_player") : nullptr;
+                if (tex)
+                {
+                    Engine::ParamsSetBrushFromTexture b{tex, false};
+                    Engine::call(m.arrow, L"SetBrushFromTexture", b);
+                    Style::make_image(m.arrow, kArrowPx);
+                    Engine::ParamsSetColorAndOpacity c{kind_color(r.kind, kArrowColor)};
+                    Engine::call(m.arrow, L"SetColorAndOpacity", c);
+                    m.arrow_styled = true;
+                }
+                want_arrow = m.arrow_styled;   // an unstyled image is a white square
+            }
+            // Rotating a widget makes Slate redraw: only on a change you can see.
+            const bool turned = std::abs(r.angle - m.angle) >= 1.0;
+            if (want_arrow && (moved || turned || !m.arrow_shown))
+            {
+                const double a = r.angle * OffScreen::kPi / 180.0, out = isz / 2.0 + kArrowPx / 2.0 + 3.0;
+                Engine::ParamsSetOffsets ao{static_cast<float>(r.x + out * std::sin(a)),
+                                            static_cast<float>(r.y - out * std::cos(a)),
+                                            static_cast<float>(kArrowPx), static_cast<float>(kArrowPx)};
+                Engine::call(m.arrow_slot, L"SetOffsets", ao);
+                Engine::ParamsSetRenderTransformAngle ra{static_cast<float>(r.angle)};
+                Engine::call(m.arrow, L"SetRenderTransformAngle", ra);
+                m.angle = r.angle;
+            }
+            if (m.arrow && want_arrow != m.arrow_shown)
+            {
+                Engine::ParamsSetVisibility v{want_arrow ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
+                Engine::call(m.arrow, L"SetVisibility", v);
+                m.arrow_shown = want_arrow;
+            }
+            if (moved)
+            {
+                m.sx = sx;
+                m.sy = sy;
+                m.off = r.off;
+            }
+            if (!m.shown)
+            {
+                Engine::ParamsSetVisibility v{Engine::Vis_HitTestInvisible};
+                Engine::call(m.icon, L"SetVisibility", v);
+                m.shown = true;
+            }
+            if (m.label && want_label != m.label_shown)
+            {
+                Engine::ParamsSetVisibility v{want_label ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
+                Engine::call(m.label, L"SetVisibility", v);
+                m.label_shown = want_label;
+            }
+        }
+
+        // Screen size in widget units (m_vp_w / m_vp_h), re-read every 2 s.
+        auto refresh_viewport(std::chrono::steady_clock::time_point now) -> void
+        {
+            if (now < m_next_vp_check)
+            {
+                return;
+            }
+            m_next_vp_check = now + std::chrono::seconds(2);
+            auto* wll =
+                UObjectGlobals::StaticFindObject(nullptr, nullptr, STR("/Script/UMG.Default__WidgetLayoutLibrary"));
+            UObject* ctx = live_mm_pc();
+            struct
+            {
+                UObject* WorldContextObject{};
+                Engine::FVector2D_ ReturnValue{};
+            } vs{ctx, {}};
+            struct
+            {
+                UObject* WorldContextObject{};
+                float ReturnValue{};
+            } sc{ctx, 0.0f};
+            if (wll && ctx && Engine::call_sized(wll, L"GetViewportSize", vs) &&
+                Engine::call_sized(wll, L"GetViewportScale", sc) && sc.ReturnValue > 0.01f &&
+                vs.ReturnValue.X > 1.0 && vs.ReturnValue.Y > 1.0)
+            {
+                m_vp_w = vs.ReturnValue.X / sc.ReturnValue;
+                m_vp_h = vs.ReturnValue.Y / sc.ReturnValue;
+            }
         }
 
         auto tick_world_marks() -> void
@@ -9267,105 +10158,108 @@ inline bool g_wp_on = false;
                 Output::send<LogLevel::Default>(STR("[Lodestone] world marker projection {}\n"),
                                                 m_wll_ok ? STR("ready") : STR("UNAVAILABLE (layout mismatch)"));
             }
-            static constexpr int kMarkLayer[2] = {kPalSpeciesLayer, kEffigyLayer};
-            const bool icons = m_icons_ready.load(std::memory_order_acquire);
-            constexpr double isz = 34.0;
-            for (int i = 0; i < 2; ++i)
+            if (!active || m_wll_ok != 1)
             {
-                WorldMark& m = m_wm[i];
-                const int layer = kMarkLayer[i];
-                const Nearest* n = nullptr;
-                if (active && m_wll_ok == 1 && m.icon_slot && is_layer_on(layer))
+                for (auto& m : m_wm)
                 {
-                    auto it = m_nearest.find(layer);
+                    hide_world_mark(m);
+                }
+                return;
+            }
+            refresh_viewport(std::chrono::steady_clock::now());
+            std::vector<MarkReq> reqs;
+            // Slot 0: the tracked Pal.
+            {
+                const Nearest* n = nullptr;
+                if (is_layer_on(kPalSpeciesLayer))
+                {
+                    auto it = m_nearest.find(kPalSpeciesLayer);
                     if (it != m_nearest.end() && it->second.has_z)
                     {
                         n = &it->second;
                     }
                 }
                 const double dx = n ? n->wx - px : 0.0, dy = n ? n->wy - py : 0.0;
-                const double hdist = std::sqrt(dx * dx + dy * dy);
-                const bool real = i == 0 && m_track_kind != TrackSpawn;   // shown at any distance
-                if (!n || (!real && hdist > g_world_marker_range * 100.0))
+                const bool real = m_track_kind != TrackSpawn;   // shown at any distance
+                if (!n || (!real && std::sqrt(dx * dx + dy * dy) > g_world_marker_range * 100.0))
+                {
+                    hide_world_mark(m_wm[0]);
+                }
+                else
+                {
+                    std::wstring name = display_name(g_track_pal);
+                    if (m_track_kind != TrackLive)
+                    {
+                        name += m_track_kind == TrackRemembered ? L" last seen" : L" spawn";
+                    }
+                    reqs.push_back({&m_wm[0], n->icon, n->color, n->wx, n->wy, n->wz, std::move(name), true,
+                                    static_cast<int>(m_track_kind)});
+                }
+            }
+            // The rest: nearby items. A slot keeps its item while that item stays listed, so
+            // icons are not repainted every time the distance order changes.
+            if (refresh_world_items(px, py, pz))
+            {
+                std::unordered_set<uint64_t> wanted, placed;
+                for (const auto& it : m_world_items)
+                {
+                    wanted.insert(it.key);
+                }
+                for (int i = 1; i <= kWorldItemSlots; ++i)
+                {
+                    WorldMark& m = m_wm[i];
+                    if (m.key && wanted.contains(m.key))
+                    {
+                        placed.insert(m.key);
+                    }
+                    else
+                    {
+                        m.key = 0;
+                    }
+                }
+                int free_slot = 1;
+                for (const auto& it : m_world_items)
+                {
+                    if (!placed.insert(it.key).second)
+                    {
+                        continue;
+                    }
+                    while (free_slot <= kWorldItemSlots && m_wm[free_slot].key)
+                    {
+                        ++free_slot;
+                    }
+                    if (free_slot > kWorldItemSlots)
+                    {
+                        break;
+                    }
+                    m_wm[free_slot].key = it.key;
+                }
+            }
+            for (int i = 1; i <= kWorldItemSlots; ++i)
+            {
+                WorldMark& m = m_wm[i];
+                const WorldItems::Item* item = nullptr;
+                for (const auto& it : m_world_items)
+                {
+                    if (m.key && it.key == m.key)
+                    {
+                        item = &it;
+                        break;
+                    }
+                }
+                if (!item)
                 {
                     hide_world_mark(m);
                     continue;
                 }
-                // Aim a little above the point: spawn points sit on the ground, effigies at their base.
-                ParamsProjectToWidget pp{pc, {n->wx, n->wy, n->wz + 120.0}, {}, false, false};
-                if (!Engine::call(m_wll, L"ProjectWorldLocationToWidgetPosition", pp) || !pp.ReturnValue)
-                {
-                    hide_world_mark(m);   // behind the camera
-                    continue;
-                }
-                const float sx = static_cast<float>(pp.ScreenPosition.X);
-                const float sy = static_cast<float>(pp.ScreenPosition.Y);
-                if (!m.styled || m.cur_icon != n->icon)
-                {
-                    const bool glyph = n->icon && Style::icon_is_glyph(n->icon);
-                    UObject* tex = (icons && n->icon) ? layer_texture(n->icon) : nullptr;
-                    if (tex)
-                    {
-                        Engine::ParamsSetBrushFromTexture b{tex, false};
-                        Engine::call(m.icon, L"SetBrushFromTexture", b);
-                        Style::make_image(m.icon, isz);
-                        Engine::ParamsSetColorAndOpacity c{glyph ? n->color
-                                                                 : Engine::FLinearColor_{1.0f, 1.0f, 1.0f, 1.0f}};
-                        Engine::call(m.icon, L"SetColorAndOpacity", c);
-                        m.cur_icon = n->icon;
-                    }
-                    else
-                    {
-                        Engine::ParamsSetBrushResourceObject none{nullptr};
-                        Engine::call(m.icon, L"SetBrushResourceObject", none);
-                        Style::make_round(m.icon, isz / 2.0);
-                        Engine::ParamsSetColorAndOpacity c{n->color};
-                        Engine::call(m.icon, L"SetColorAndOpacity", c);
-                        m.cur_icon = nullptr;
-                    }
-                    m.styled = tex != nullptr;
-                }
-                Engine::ParamsSetOffsets io{sx, sy, static_cast<float>(isz), static_cast<float>(isz)};
-                Engine::call(m.icon_slot, L"SetOffsets", io);
-                if (m.label_slot)
-                {
-                    const double dz = n->wz - pz;
-                    const double d3 = std::sqrt(hdist * hdist + dz * dz) / 100.0;
-                    std::wstring text = (i == 0) ? display_name(g_track_pal) : std::wstring(L"Effigy");
-                    if (i == 0 && m_track_kind != TrackLive)
-                    {
-                        text += m_track_kind == TrackRemembered ? L" last seen" : L" spawn";
-                    }
-                    wchar_t buf[32];
-                    std::swprintf(buf, std::size(buf), L"  %.0fm", d3);
-                    text += buf;
-                    if (std::abs(dz) >= 800.0)
-                    {
-                        std::swprintf(buf, std::size(buf), dz > 0 ? L"  (%.0fm up)" : L"  (%.0fm down)",
-                                      std::abs(dz) / 100.0);
-                        text += buf;
-                    }
-                    if (text != m.cur_text)
-                    {
-                        Engine::ParamsSetText st{FText(text.c_str())};
-                        Engine::call(m.label, L"SetText", st);
-                        m.cur_text = text;
-                    }
-                    Engine::ParamsSetOffsets lo{sx, sy + 2.0f, 320.0f, 30.0f};
-                    Engine::call(m.label_slot, L"SetOffsets", lo);
-                }
-                if (!m.shown)
-                {
-                    for (UObject* w : {m.icon, m.label})
-                    {
-                        if (w)
-                        {
-                            Engine::ParamsSetVisibility v{Engine::Vis_HitTestInvisible};
-                            Engine::call(w, L"SetVisibility", v);
-                        }
-                    }
-                    m.shown = true;
-                }
+                reqs.push_back({&m, item->icon, {item->r, item->g, item->b, item->a}, item->x, item->y,
+                                item->has_z ? item->z : pz,
+                                item->label ? world_item_name(item->layer) : std::wstring{}, false});
+            }
+            place_world_marks(reqs, pc, px, py, pz, yaw, has_yaw);
+            for (const auto& r : reqs)
+            {
+                draw_world_mark(r, pz);
             }
         }
 
@@ -10781,6 +11675,10 @@ inline bool g_wp_on = false;
                                                 Style::srgb8(layer.b), 1.0f};
                 for (size_t i = 0; i < layer.count; ++i)
                 {
+                    if (!WorldItems::reachable(Data::kLayerZ[id].z[i], pz))
+                    {
+                        continue;   // inside a dungeon the player is not in
+                    }
                     place(static_cast<double>(layer.points[i].x), static_cast<double>(layer.points[i].y),
                           layer.icon, col);
                 }
@@ -11069,7 +11967,7 @@ inline bool g_wp_on = false;
             if (now >= m_next_compass_recompute)
             {
                 m_next_compass_recompute = now + std::chrono::milliseconds(1000);
-                compute_nearest(px, py);
+                compute_nearest(px, py, pz);
                 // Overlay the LIVE actor layers (eggs/dungeons/lucky). compute_nearest just
                 // rebuilt m_nearest from the map-open pool, which is stale for things that spawn/
                 // stream while walking -- refresh_live_nearest keeps m_live_nearest fresh off its
@@ -11284,29 +12182,9 @@ inline bool g_wp_on = false;
 
             // Room around the strip, from its anchor/offset and the screen size (refreshed
             // every 2 s). Unknown screen size = unlimited room = the old placement.
-            if (edges && now >= m_next_vp_check)
+            if (edges)
             {
-                m_next_vp_check = now + std::chrono::seconds(2);
-                auto* wll = UObjectGlobals::StaticFindObject(nullptr, nullptr,
-                                                             STR("/Script/UMG.Default__WidgetLayoutLibrary"));
-                UObject* ctx = live_mm_pc();
-                struct
-                {
-                    UObject* WorldContextObject{};
-                    Engine::FVector2D_ ReturnValue{};
-                } vs{ctx, {}};
-                struct
-                {
-                    UObject* WorldContextObject{};
-                    float ReturnValue{};
-                } sc{ctx, 0.0f};
-                if (wll && ctx && Engine::call_sized(wll, L"GetViewportSize", vs) &&
-                    Engine::call_sized(wll, L"GetViewportScale", sc) && sc.ReturnValue > 0.01f &&
-                    vs.ReturnValue.X > 1.0 && vs.ReturnValue.Y > 1.0)
-                {
-                    m_vp_w = vs.ReturnValue.X / sc.ReturnValue;
-                    m_vp_h = vs.ReturnValue.Y / sc.ReturnValue;
-                }
+                refresh_viewport(now);
             }
             const double kHuge = 1e9;
             double room_l = kHuge, room_r = kHuge, room_below = kHuge, room_above = kHuge;
@@ -11565,12 +12443,26 @@ inline bool g_wp_on = false;
                     m.cur_color = p.color;
                     m.styled = true;
                 }
-                Engine::ParamsSetOffsets io{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(isz),
-                                            static_cast<float>(isz)};
+                // A real tracked Pal: bigger, pulsing, red distance. Last seen: orange.
+                const int kind = p.layer == kPalSpeciesLayer ? static_cast<int>(m_track_kind) : -1;
+                const double msz = kind == TrackLive         ? isz * (1.2 + 0.25 * pulse(now))
+                                   : kind == TrackRemembered ? isz * 1.15
+                                                             : isz;
+                if (m.label && m.cur_kind != kind)
+                {
+                    Engine::ParamsSetTextColor tc{kind_color(kind, {1.0f, 1.0f, 1.0f, 0.95f}), 0};
+                    Engine::call(m.label, L"SetColorAndOpacity", tc);
+                    m.cur_kind = kind;
+                }
+                Engine::ParamsSetOffsets io{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(msz),
+                                            static_cast<float>(msz)};
                 Engine::call(m.icon_slot, L"SetOffsets", io);
                 // Off the arc reads as "not in view": dimmed, so it never passes for a target
                 // you are facing. Only re-set on a change of zone.
-                const float opacity = (p.zone == ZoneArc) ? 1.0f : 0.7f;
+                // A spot where the tracked Pal might spawn is dimmed too; a real one never is.
+                const float opacity = kind == TrackLive ? 1.0f
+                                                        : ((p.zone == ZoneArc) ? 1.0f : 0.7f) *
+                                                              (kind == TrackSpawn ? 0.6f : 1.0f);
                 if (m.cur_opacity != opacity)
                 {
                     Engine::ParamsSetRenderOpacity ro{opacity};
