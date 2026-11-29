@@ -4,6 +4,14 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.3.2 — 2026-11-29
+- Track a Pal: a spawn spot is checked about 2 seconds after you arrive, not up to
+  8. Layers that are off no longer take a turn in the live scan, the Pal scan runs
+  every second while a Pal is tracked, and a spot is checked as soon as you have
+  been there 1.5 s (time for its Pals to load in).
+- The other live layers (eggs, dungeons, schematics, lucky, catch) also update
+  sooner when some of them are off.
+
 ## 0.3.1 — 2026-11-27 (commit f10a6ac, DLL sha256 6362b66f…)
 - Fix: opening the map inside the World Tree drew nothing until the main map had
   been opened that session (0.3.0). The main-map fit is now saved in

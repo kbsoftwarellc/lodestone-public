@@ -62,7 +62,7 @@
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.3.1"
+#define LODESTONE_VERSION L"0.3.2"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -230,8 +230,9 @@ inline bool g_compass_flip_east = true;
 // and is unreliable through Proton). Default on.
 inline bool g_lucky_sound = true;
 // How often each live actor layer (eggs / dungeons / lucky) refreshes on the compass WITHOUT
-// opening the map, in seconds (CompassLiveSec). The three rotate one-per-fire, so a fire lands
-// every g_compass_live_sec/3 s. Lower = snappier, higher = less CPU. Default 6.
+// opening the map, in seconds (CompassLiveSec). The layers that are ON rotate one-per-fire, a
+// fire every g_compass_live_sec/3 s. Lower = snappier, higher = less CPU. Default 6. The Pal
+// scan runs on its own faster clock while a Pal is tracked (kTrackWalk).
 inline double g_compass_live_sec = 6.0;
 
 // Track-one-Pal (species layer). The INTERNAL Pal name (e.g. SheepBall = Lamball),
@@ -2004,6 +2005,18 @@ inline bool g_wp_on = false;
         static constexpr double kTrackReachUU = 5000.0;      // 50 m: "you got there"
         static constexpr double kTrackOccupiedUU = 15000.0;  // a live one this close keeps the point
         static constexpr auto kTrackForget = std::chrono::minutes(10);
+        // How long to be within reach of a point before "none there" counts: its Pals still
+        // have to spawn and replicate, and a fast mount gets there before they do. Only a
+        // walk STARTED after this can hide the point. 1.5 s is a first guess; the SPOTTED
+        // log line says when a point was hidden too soon.
+        static constexpr auto kTrackSettle = std::chrono::milliseconds(1500);
+        static constexpr auto kTrackWalk = std::chrono::milliseconds(1000);   // Pal walk while tracking
+        struct TrackReach
+        {
+            std::chrono::steady_clock::time_point since;   // when we came within reach
+            bool asked = false;                            // prompt walk already requested
+        };
+        std::unordered_map<uint64_t, TrackReach> m_track_reach;   // points within reach, not hidden
         static auto track_key(double x, double y) -> uint64_t
         {
             return (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(std::lround(x)))) << 32) |
@@ -2071,6 +2084,10 @@ inline bool g_wp_on = false;
         bool m_live_cands_walked[kLiveKinds]{};           // guarded by m_live_mx: list came from a walk
         int m_live_walk_idx = 0;                                    // update thread: round-robin kind
         std::chrono::steady_clock::time_point m_next_live_walk{};   // update thread
+        std::chrono::steady_clock::time_point m_next_pal_walk{};    // update thread: tracked-Pal clock
+        bool m_live_off_sent[kLiveKinds]{};                         // update thread: empty list published
+        std::atomic<bool> m_track_want_walk{false};   // game thread: a reached point is ready to judge
+        std::chrono::steady_clock::time_point m_pal_walk_at{};   // guarded by m_live_mx: Pal walk START
         std::atomic<bool> m_live_player_ok{false};   // game thread has a player; gates the walks
         // The controller the game thread last validated, with its object-array slot, for
         // the update thread to use as world context (published_pc checks the slot first).
@@ -5165,7 +5182,8 @@ inline bool g_wp_on = false;
         }
 
         // The object-array walks behind refresh_live_nearest: one class per fire,
-        // round-robin, so each layer is re-walked every 4 fires. Runs on UE4SS's update
+        // round-robin over the kinds some layer needs; a tracked Pal gets its own 1 s
+        // clock plus a walk on request (m_track_want_walk). Runs on UE4SS's update
         // thread (from tick_map, inside its SEH guard). Measured on a 20 min session a
         // single walk costs 45-60 ms and climbs as the world streams in; with the player
         // lookup on top, doing this on the game thread froze it 75-120 ms every 2 s.
@@ -5178,14 +5196,6 @@ inline bool g_wp_on = false;
             {
                 return;   // title screen / loading: nobody to find things for
             }
-            const auto now = std::chrono::steady_clock::now();
-            if (now < m_next_live_walk)
-            {
-                return;
-            }
-            m_next_live_walk =
-                now + std::chrono::milliseconds(std::max<long long>(200, static_cast<long long>(
-                                                                             g_compass_live_sec * 1000.0 / 3.0)));
             struct Kind
             {
                 int layer;
@@ -5197,32 +5207,106 @@ inline bool g_wp_on = false;
                 {kSchematicLayer, L"BP_LevelObject_ItemPickupTower_C"},
                 {kLuckyLayer, L"PalCharacter"},
             };
-            const int kind = m_live_walk_idx;
-            m_live_walk_idx = (m_live_walk_idx + 1) % kLiveKinds;
-            std::vector<LiveCand> found;
-            // The Pal walk feeds two layers (Lucky and Catch). All layers off: publish an
-            // empty list without walking.
-            const bool wanted =
-                is_layer_on(kKinds[kind].layer) || (kind == kLivePal && is_layer_on(kCatchLayer)) ||
-                (kind == kLiveDungeon && is_layer_on(kBossDungeonLayer)) ||
-                (kind == kLivePal && !g_track_pal.empty() && is_layer_on(kPalSpeciesLayer));
-            if (wanted)
+            // The Pal walk feeds three layers (Lucky, Catch, tracked Pal), the dungeon walk two.
+            const bool tracking = !g_track_pal.empty() && is_layer_on(kPalSpeciesLayer);
+            bool wanted[kLiveKinds];
+            for (int k = 0; k < kLiveKinds; ++k)
             {
-                std::vector<UObject*> objs;
-                UObjectGlobals::FindAllOf(kKinds[kind].cls, objs);
-                found.reserve(objs.size());
-                for (auto* o : objs)
+                wanted[k] = is_layer_on(kKinds[k].layer) ||
+                            (k == kLivePal && (is_layer_on(kCatchLayer) || tracking)) ||
+                            (k == kLiveDungeon && is_layer_on(kBossDungeonLayer));
+                // Nothing needs this kind: publish one empty list, then leave it out of the
+                // rotation. It used to keep its turn, so with eggs, dungeons and schematics
+                // all off the Pal list was still only re-walked every 8 s.
+                if (wanted[k])
                 {
-                    if (o)
+                    m_live_off_sent[k] = false;
+                }
+                else if (!m_live_off_sent[k])
+                {
+                    m_live_off_sent[k] = true;
+                    std::lock_guard<std::mutex> lock(m_live_mx);
+                    m_live_cands[k].clear();
+                    m_live_cands_fresh[k] = true;
+                    m_live_cands_walked[k] = false;
+                }
+            }
+            // At most one walk per call. A tracked Pal has its own clock and goes first; at
+            // one walk per ~300 ms tick the others still get theirs in between.
+            const auto now = std::chrono::steady_clock::now();
+            const auto rotate = std::chrono::milliseconds(
+                std::max<long long>(200, static_cast<long long>(g_compass_live_sec * 1000.0 / 3.0)));
+            int kind = -1;
+            if (tracking && (m_track_want_walk.exchange(false) || now >= m_next_pal_walk))
+            {
+                kind = kLivePal;
+                m_next_pal_walk = now + std::min<std::chrono::milliseconds>(kTrackWalk, rotate);
+            }
+            else if (now >= m_next_live_walk)
+            {
+                m_next_live_walk = now + rotate;
+                for (int step = 0; step < kLiveKinds && kind < 0; ++step)
+                {
+                    const int k = m_live_walk_idx;
+                    m_live_walk_idx = (m_live_walk_idx + 1) % kLiveKinds;
+                    if (wanted[k] && !(tracking && k == kLivePal))
                     {
-                        found.push_back({o, o->GetInternalIndex()});
+                        kind = k;
                     }
+                }
+            }
+            if (kind < 0)
+            {
+                return;
+            }
+            std::vector<LiveCand> found;
+            std::vector<UObject*> objs;
+            UObjectGlobals::FindAllOf(kKinds[kind].cls, objs);
+            found.reserve(objs.size());
+            for (auto* o : objs)
+            {
+                if (o)
+                {
+                    found.push_back({o, o->GetInternalIndex()});
                 }
             }
             std::lock_guard<std::mutex> lock(m_live_mx);
             m_live_cands[kind] = std::move(found);
             m_live_cands_fresh[kind] = true;
-            m_live_cands_walked[kind] = wanted;
+            m_live_cands_walked[kind] = true;
+            if (kind == kLivePal)
+            {
+                m_pal_walk_at = now;
+            }
+        }
+
+        // Which tracked-Pal points we are standing at, and since when. Runs on every pass of
+        // refresh_live_nearest (not just when a Pal list lands), so the settle time counts
+        // from arrival; once it is up, asks the update thread for a walk right away.
+        auto track_reach_tick(double px, double py, std::chrono::steady_clock::time_point now) -> void
+        {
+            std::unordered_map<uint64_t, TrackReach> here;   // rebuilt: drops points we left
+            if (!g_track_pal.empty() && is_layer_on(kPalSpeciesLayer))
+            {
+                for (const auto& t : m_track_pts)
+                {
+                    const double dx = t.x - px, dy = t.y - py;
+                    if (dx * dx + dy * dy > kTrackReachUU * kTrackReachUU || track_cleared(t.x, t.y, now))
+                    {
+                        continue;
+                    }
+                    const uint64_t key = track_key(t.x, t.y);
+                    const auto it = m_track_reach.find(key);
+                    TrackReach r = it != m_track_reach.end() ? it->second : TrackReach{now};
+                    if (!r.asked && now >= r.since + kTrackSettle)
+                    {
+                        r.asked = true;
+                        m_track_want_walk.store(true);
+                    }
+                    here.emplace(key, r);
+                }
+            }
+            m_track_reach.swap(here);
         }
 
         // Refresh the compass's nearest-of-each for the ACTOR-based layers (eggs, dungeons,
@@ -5244,7 +5328,7 @@ inline bool g_wp_on = false;
             {
                 return;
             }
-            m_next_live_scan = now + std::chrono::milliseconds(500);
+            m_next_live_scan = now + std::chrono::milliseconds(250);   // cheap unless a list is fresh
             // Times this call and, if it is the slowest so far, remembers which kinds it
             // handled -- so the cost line can say which layer a slow scan belonged to.
             struct LiveScope
@@ -5275,11 +5359,13 @@ inline bool g_wp_on = false;
                 return;
             }
             m_live_player_ok.store(true);
+            track_reach_tick(px, py, now);
 
             static constexpr int kLayerOf[kLiveKinds] = {kEggLayer, kDungeonLayer, kSchematicLayer, kLuckyLayer};
             for (int kind = 0; kind < kLiveKinds; ++kind)
             {
                 std::vector<LiveCand> cands;
+                std::chrono::steady_clock::time_point pal_walk_at{};
                 {
                     std::lock_guard<std::mutex> lock(m_live_mx);
                     if (!m_live_cands_fresh[kind])
@@ -5288,6 +5374,7 @@ inline bool g_wp_on = false;
                     }
                     m_live_cands_fresh[kind] = false;
                     cands = m_live_cands[kind];
+                    pal_walk_at = m_pal_walk_at;
                 }
                 perf.kinds |= 1 << kind;
                 // Keep only actors still alive in the slot they were found in. The walk
@@ -5411,16 +5498,18 @@ inline bool g_wp_on = false;
                         size_t newly = 0;
                         for (const auto& t : m_track_pts)
                         {
-                            const double dx = t.x - px, dy = t.y - py;
-                            if (dx * dx + dy * dy > kTrackReachUU * kTrackReachUU)
+                            const uint64_t key = track_key(t.x, t.y);
+                            const auto rit = m_track_reach.find(key);
+                            if (rit == m_track_reach.end() || pal_walk_at < rit->second.since + kTrackSettle)
                             {
-                                continue;
+                                continue;   // not here, or this walk is too early to say "none"
                             }
                             if (seen && std::hypot(lx - t.x, ly - t.y) < kTrackOccupiedUU)
                             {
                                 continue;   // one is right here: keep the point
                             }
-                            if (m_track_cleared.try_emplace(track_key(t.x, t.y), now).second)
+                            m_track_reach.erase(rit);
+                            if (m_track_cleared.try_emplace(key, now).second)
                             {
                                 ++newly;
                             }
@@ -5432,6 +5521,10 @@ inline bool g_wp_on = false;
                                     "hidden for 10 min ({} hidden)\n"),
                                 g_track_pal.c_str(), newly, m_track_cleared.size());
                         }
+                        if (newly || seen != m_track_seen)
+                        {
+                            m_next_compass_recompute = {};   // show the new target now, not in up to 1 s
+                        }
                         if (seen)
                         {
                             tn.valid = true;
@@ -5442,9 +5535,37 @@ inline bool g_wp_on = false;
                             tn.dist = ld;
                             if (!m_track_seen)
                             {
-                                Output::send<LogLevel::Default>(
-                                    STR("[Lodestone] tracked Pal '{}' SPOTTED live, {:.0f}m away\n"),
-                                    g_track_pal.c_str(), ld / 100.0);
+                                // A point hidden here moments ago = kTrackSettle is too short.
+                                long long hid_ms = -1;
+                                for (const auto& t : m_track_pts)
+                                {
+                                    const auto cit = m_track_cleared.find(track_key(t.x, t.y));
+                                    if (cit == m_track_cleared.end() ||
+                                        std::hypot(lx - t.x, ly - t.y) >= kTrackOccupiedUU)
+                                    {
+                                        continue;
+                                    }
+                                    const long long ms =
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(now - cit->second)
+                                            .count();
+                                    if (hid_ms < 0 || ms < hid_ms)
+                                    {
+                                        hid_ms = ms;
+                                    }
+                                }
+                                if (hid_ms >= 0 && hid_ms < 30000)
+                                {
+                                    Output::send<LogLevel::Default>(
+                                        STR("[Lodestone] tracked Pal '{}' SPOTTED live, {:.0f}m away -- a point there "
+                                            "was hidden {} ms ago (too soon?)\n"),
+                                        g_track_pal.c_str(), ld / 100.0, hid_ms);
+                                }
+                                else
+                                {
+                                    Output::send<LogLevel::Default>(
+                                        STR("[Lodestone] tracked Pal '{}' SPOTTED live, {:.0f}m away\n"),
+                                        g_track_pal.c_str(), ld / 100.0);
+                                }
                             }
                             m_track_seen = true;
                         }
