@@ -69,6 +69,16 @@ int main()
         it.has_z = false;
         check(WorldItems::distance(it, 0, 0, 5000.0) == 300.0, "unknown height: flat distance");
     }
+    // Underground points count only down there with them, in the same room.
+    {
+        using namespace WorldItems;
+        check(!underground(INT32_MIN) && reachable(INT32_MIN, 0.0), "unknown height = surface");
+        check(!underground(-13603) && underground(-36264), "deepest ore is surface, shallowest room is not");
+        check(!reachable(-60000, -2000.0) && !reachable(-60000, 60000.0), "not from the surface or the sky");
+        check(reachable(-60000, -61000.0) && reachable(-60000, -50000.0), "in the room with it");
+        check(!reachable(-60000, -75000.0) && !reachable(-60000, -42000.0), "not from a room above or below");
+        check(reachable(500, -60000.0), "surface points are never filtered");
+    }
     // The height tables line up with the points they belong to.
     check(std::size(Data::kLayerZ) == std::size(Data::kLayers), "one height table per layer");
     check(std::size(Data::kNoteZ) == std::size(Data::kNotes), "one height per note");
@@ -78,11 +88,20 @@ int main()
     }
     size_t total = 0, known = 0;
     bool lotus_seen = false;
+    size_t dungeon_only = 0;
     for (size_t l = 0; l < std::size(Data::kLayers); ++l)
     {
         const auto& layer = Data::kLayers[l];
         check(Data::kLayerZ[l].count == layer.count, "height count = point count");
         const bool lotus = std::wcscmp(layer.key, L"Lotus") == 0;
+        const bool coin = std::wcscmp(layer.key, L"DogCoin") == 0;
+        size_t surface = 0;
+        for (size_t i = 0; i < layer.count; ++i)
+        {
+            surface += WorldItems::underground(Data::kLayerZ[l].z[i]) ? 0 : 1;
+        }
+        check((surface == 0) == (lotus || coin), "Life Lotus and Dog Coin, and only they, have no surface points");
+        dungeon_only += surface == 0 ? 1 : 0;
         lotus_seen = lotus_seen || lotus;
         for (size_t i = 0; i < layer.count; ++i)
         {
@@ -103,6 +122,7 @@ int main()
         }
     }
     check(lotus_seen, "lotus layer found");
+    check(dungeon_only == 2, "both dungeon-only layers found");
     std::printf("heights known: %zu of %zu\n", known, total);
     check(known * 100 > total * 99, "over 99% of points have a height");
     std::puts("OK");

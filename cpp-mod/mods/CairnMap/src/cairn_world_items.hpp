@@ -9,6 +9,25 @@
 
 namespace CairnMap::WorldItems
 {
+    // Dungeon interiors are rooms far below the world (z -36k..-80k; the lowest surface
+    // point is about -14k). Their x,y say nothing about which entrance leads there: the
+    // same rooms repeat all over the map, no nearer to an entrance than any other spot.
+    inline constexpr int32_t kUndergroundZ = -15000;
+    inline constexpr double kRoomHeight = 10000.0;   // rooms can be stacked: 100 m up or down
+
+    // INT32_MIN = height not known, taken as surface.
+    constexpr auto underground(int32_t z) -> bool
+    {
+        return z != INT32_MIN && z < kUndergroundZ;
+    }
+
+    // Can a player at height pz be in the same place as this point? Always yes for a
+    // surface point; an underground one only counts down there with it.
+    constexpr auto reachable(int32_t z, double pz) -> bool
+    {
+        return !underground(z) || (z - pz <= kRoomHeight && pz - z <= kRoomHeight);
+    }
+
     struct Item
     {
         int layer = 0;

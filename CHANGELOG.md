@@ -4,6 +4,17 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.4.1 — 2026-11-29
+- Items inside dungeons no longer show as pins on the map, or on the compass and
+  minimap while you are on the surface: all Life Lotus (700) and Dog Coins (128),
+  and the underground part of Paldium (887 of 2060), Ore Rocks (368), Mushrooms
+  (79) and Skill Fruit (4). Those pins pointed at empty ground. The data does not
+  say which entrance leads to which room, so they cannot be moved to the entrance.
+- Inside a dungeon the compass and minimap show the ones in there with you, like
+  the in-world icons.
+- Life Lotus and Dog Coin are marked "(dungeon)" in the panel; the other counts are
+  what the map can show.
+
 ## 0.4.0 — 2026-11-29 (commit 17219c8, DLL sha256 b1288a34…)
 - In-world markers for every item on a layer that is on, as you get close: ore,
   chests, eggs, notes, dungeons, towers and the rest. Height included, so the icon

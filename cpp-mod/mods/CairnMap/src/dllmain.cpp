@@ -64,7 +64,7 @@
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.4.0"
+#define LODESTONE_VERSION L"0.4.1"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -2752,14 +2752,35 @@ inline bool g_wp_on = false;
             return it == m_layer_on.end() ? true : it->second;
         }
 
+        // Points of a kLayers row that are not inside a dungeon (see WorldItems::underground).
+        static auto surface_count(int id) -> int
+        {
+            static const std::vector<int> counts = [] {
+                std::vector<int> v;
+                for (size_t l = 0; l < std::size(Data::kLayers); ++l)
+                {
+                    int n = 0;
+                    for (size_t i = 0; i < Data::kLayers[l].count; ++i)
+                    {
+                        n += WorldItems::underground(Data::kLayerZ[l].z[i]) ? 0 : 1;
+                    }
+                    v.push_back(n);
+                }
+                return v;
+            }();
+            return counts[static_cast<size_t>(id)];
+        }
+
         // Total points of a layer, for the palworld.gg-style count badge. Static layers
-        // read their embedded count; the live layers (eggs / fast travel / towers / sealed
+        // read their embedded count (surface points only); the live layers (eggs / fast travel / towers / sealed
         // realms) have no static data, so count them from the placed dot pool.
         auto layer_count(int id) const -> int
         {
             if (id >= 0 && id < static_cast<int>(std::size(Data::kLayers)))
             {
-                return static_cast<int>(Data::kLayers[id].count);
+                // What the map can show; a layer that is all underground keeps its full count.
+                const int surface = surface_count(id);
+                return surface > 0 ? surface : static_cast<int>(Data::kLayers[id].count);
             }
             if (id == kEffigyLayer)
             {
@@ -2899,7 +2920,19 @@ inline bool g_wp_on = false;
             const auto& l = Data::kLayers[idx];
             // Show the real in-game item name (l.display), not the internal key -- the key
             // stays the settings.txt id + log label everywhere else.
-            return {PanelItem::Row, l.display, idx, l.icon, Style::srgb8(l.r), Style::srgb8(l.g), Style::srgb8(l.b)};
+            // A layer with nothing on the surface has no map pins: say where its items are,
+            // or the toggle looks broken.
+            static const std::vector<std::wstring> dungeon_labels = [] {
+                std::vector<std::wstring> v;
+                for (const auto& row : Data::kLayers)
+                {
+                    v.push_back(std::wstring(row.display) + L" (dungeon)");
+                }
+                return v;
+            }();
+            const wchar_t* label =
+                surface_count(idx) == 0 ? dungeon_labels[static_cast<size_t>(idx)].c_str() : l.display;
+            return {PanelItem::Row, label, idx, l.icon, Style::srgb8(l.r), Style::srgb8(l.g), Style::srgb8(l.b)};
         }
 
         // The panel model. Two modes (2026-07-19 redesign):
@@ -6793,7 +6826,7 @@ inline bool g_wp_on = false;
                 Output::send<LogLevel::Warning>(STR("[Lodestone] player probe: no player position\n"));
                 return;
             }
-            compute_nearest(px, py);
+            compute_nearest(px, py, pz);
             if (m_track_kind != TrackSpawn)
             {
                 overlay_tracked_pal(px, py);   // a real one, not the nearest spawn-point dot
@@ -6839,7 +6872,7 @@ inline bool g_wp_on = false;
         // via base_hidden, so the readout means "nearest one you still need"; and
         // off-map points are already filtered. Cost is one pass over ~7.6k dots on
         // map open, next to a ~140ms placement -- not worth a spatial index.
-        auto compute_nearest(double px, double py) -> void
+        auto compute_nearest(double px, double py, double pz) -> void
         {
             m_nearest.clear();
             m_have_player = false;
@@ -6852,6 +6885,11 @@ inline bool g_wp_on = false;
             // then "north" in world coords is not up on screen. Canvas +y is down
             // (UMG), hence the negation.
             const auto pc = m_calibration->transform.apply(px, py);
+            const auto bearing = [&](double wx, double wy) -> double {
+                const auto q = m_calibration->transform.apply(wx, wy);
+                const double deg = std::atan2(q.x - pc.x, -(q.y - pc.y)) * 180.0 / 3.14159265358979323846;
+                return deg < 0.0 ? deg + 360.0 : deg;
+            };
             const size_t placed = std::min(m_emit_cursor, m_dots.size());
             for (size_t i = 0; i < placed; ++i)
             {
@@ -6868,18 +6906,57 @@ inline bool g_wp_on = false;
                 {
                     continue;
                 }
-                const auto q = m_calibration->transform.apply(d.wx, d.wy);
-                double deg = std::atan2(q.x - pc.x, -(q.y - pc.y)) * 180.0 / 3.14159265358979323846;
-                if (deg < 0.0)
-                {
-                    deg += 360.0;
-                }
-                Nearest nn{dist, deg, d.wx, d.wy, d.icon, d.color};
+                Nearest nn{dist, bearing(d.wx, d.wy), d.wx, d.wy, d.icon, d.color};
                 if (d.layer_id == kEffigyLayer)
                 {
                     nn.has_z = effigy_z(d.wx, d.wy, nn.wz);
                 }
                 m_nearest[d.layer_id] = nn;
+            }
+            // Inside a dungeon: the pool has no underground points (place_dots), so take the
+            // nearest one in here with the player. It replaces a pick on the surface above.
+            if (pz < WorldItems::kUndergroundZ)
+            {
+                constexpr double kInHere = 30000.0;   // 300 m
+                for (size_t l = 0; l < std::size(Data::kLayers); ++l)
+                {
+                    const auto& layer = Data::kLayers[l];
+                    const int id = static_cast<int>(l);
+                    if (!is_layer_on(id))
+                    {
+                        continue;
+                    }
+                    double best = kInHere;
+                    size_t hit = layer.count;
+                    for (size_t i = 0; i < layer.count; ++i)
+                    {
+                        const int32_t z = Data::kLayerZ[l].z[i];
+                        if (!WorldItems::underground(z) || !WorldItems::reachable(z, pz))
+                        {
+                            continue;
+                        }
+                        const double dx = layer.points[i].x - px, dy = layer.points[i].y - py, dz = z - pz;
+                        const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (dist < best)
+                        {
+                            best = dist;
+                            hit = i;
+                        }
+                    }
+                    if (hit < layer.count)
+                    {
+                        const double wx = layer.points[hit].x, wy = layer.points[hit].y;
+                        m_nearest[id] = Nearest{best,
+                                                bearing(wx, wy),
+                                                wx,
+                                                wy,
+                                                layer.icon,
+                                                {Style::srgb8(layer.r), Style::srgb8(layer.g), Style::srgb8(layer.b),
+                                                 layer.a / 255.0f},
+                                                static_cast<double>(Data::kLayerZ[l].z[hit]),
+                                                true};
+                    }
+                }
             }
             m_have_player = true;
         }
@@ -7194,6 +7271,10 @@ inline bool g_wp_on = false;
                                                   Style::srgb8(layer.b), layer.a / 255.0f};
                 for (size_t i = 0; i < layer.count; ++i)
                 {
+                    if (WorldItems::underground(Data::kLayerZ[this_layer].z[i]))
+                    {
+                        continue;   // inside a dungeon: a pin here would point at nothing
+                    }
                     const auto pos = project(layer.points[i].x, layer.points[i].y);
                     if (pos.x != pos.x || pos.x < -2000 || pos.x > 6000 || pos.y < -2000 || pos.y > 6000)
                     {
@@ -11127,6 +11208,10 @@ inline bool g_wp_on = false;
                                                 Style::srgb8(layer.b), 1.0f};
                 for (size_t i = 0; i < layer.count; ++i)
                 {
+                    if (!WorldItems::reachable(Data::kLayerZ[id].z[i], pz))
+                    {
+                        continue;   // inside a dungeon the player is not in
+                    }
                     place(static_cast<double>(layer.points[i].x), static_cast<double>(layer.points[i].y),
                           layer.icon, col);
                 }
@@ -11415,7 +11500,7 @@ inline bool g_wp_on = false;
             if (now >= m_next_compass_recompute)
             {
                 m_next_compass_recompute = now + std::chrono::milliseconds(1000);
-                compute_nearest(px, py);
+                compute_nearest(px, py, pz);
                 // Overlay the LIVE actor layers (eggs/dungeons/lucky). compute_nearest just
                 // rebuilt m_nearest from the map-open pool, which is stale for things that spawn/
                 // stream while walking -- refresh_live_nearest keeps m_live_nearest fresh off its
