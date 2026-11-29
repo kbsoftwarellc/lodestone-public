@@ -61,11 +61,12 @@
 #include "cairn_point_z.hpp"
 #include "cairn_world_items.hpp"
 #include "cairn_spawn_tell.hpp"
+#include "cairn_offscreen.hpp"
 
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.4.2"
+#define LODESTONE_VERSION L"0.4.3"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -108,6 +109,11 @@ namespace CairnMap
     // WorldItemMax icons. Effigies and notes use WorldMarkerRange.
     inline double g_world_item_range = 150.0;
     inline int g_world_item_max = 20;
+
+    // Markers that are out of view move to a ring around the middle of the screen with an
+    // arrow toward them (Kenny 11-29: "just arrow pointing behind me"): the nearest this
+    // many, the tracked Pal always among them. 0 = none.
+    inline int g_world_arrow_max = 8;
 
     // How many EV stops brighter the minimap terrain is rendered at night
     // (MinimapTerrainNightBoost). The terrain is a LIT capture, so it is exactly as dark
@@ -1950,7 +1956,8 @@ inline bool g_wp_on = false;
             // all -- the white squares on the strip.
             bool styled = false;
             Engine::FLinearColor_ cur_color{};   // last tint applied
-            float cur_opacity = 1.0f;            // dimmed while parked off the arc
+            float cur_opacity = 1.0f;            // dimmed while parked off the arc / only a maybe
+            int cur_kind = -1;                   // label colour set for this TrackKind (kind_color)
         };
         // Off-arc chrome, made on first use: a « / » chevron at each strip end and the
         // "behind" caption beside the row under it. Shown only while their zone has markers.
@@ -2427,6 +2434,9 @@ inline bool g_wp_on = false;
                 double wi = g_world_item_max;
                 num(L"WorldItemMax", wi, 1.0, static_cast<double>(kWorldItemSlots));
                 g_world_item_max = static_cast<int>(wi);
+                double wa = g_world_arrow_max;
+                num(L"WorldArrowMax", wa, 0.0, 16.0);
+                g_world_arrow_max = static_cast<int>(wa);
             }
             num(L"CompassX", g_compass_ox, 0.0, 4000.0);
             num(L"CompassY", g_compass_oy, 0.0, 4000.0);
@@ -2728,6 +2738,9 @@ inline bool g_wp_on = false;
             f << L"WorldMarkerRange=" << g_world_marker_range << L"\n";
             f << L"WorldItemRange=" << g_world_item_range << L"\n";
             f << L"WorldItemMax=" << g_world_item_max << L"\n";
+            f << L"# Of those, how many may show while out of view (behind you, off to a side), on a\n";
+            f << L"# ring around the middle of the screen with an arrow toward them (0 = none, up to 16).\n";
+            f << L"WorldArrowMax=" << g_world_arrow_max << L"\n";
             f << L"#\n";
             f << L"# Waypoint (F3): a sticky 'go here' target on the compass. On=1 when set;\n";
             f << L"# X/Y are its world coordinates. F3 sets it to the nearest marker, or clears it.\n";
@@ -9455,11 +9468,42 @@ inline bool g_wp_on = false;
             std::wstring cur_text;
             bool shown = false;
             bool label_shown = false;
+            UObject* halo = nullptr;       // tracked Pal only: the glow behind a real one
+            UObject* halo_slot = nullptr;
+            bool halo_shown = false;
+            int cur_kind = -2;             // kind the colours were set for (-2 = not set yet)
+            double size = 0.0;             // icon size last pushed
+            UObject* arrow = nullptr;      // shown only while the marker is on the ring
+            UObject* arrow_slot = nullptr;
+            bool arrow_styled = false;
+            bool arrow_shown = false;
+            float sx = 0.0f, sy = 0.0f;    // last position, arrow angle and place pushed
+            double angle = 0.0;
+            bool off = false;
             uint64_t key = 0;      // the item in this slot (0 = free)
         };
         UObject* m_wm_canvas = nullptr;
         int32_t m_wm_canvas_idx = -1;
         std::wstring m_wm_root_name;
+        static constexpr double kArrowPx = 20.0;
+        static constexpr double kHaloPx = 76.0;
+        static constexpr Engine::FLinearColor_ kArrowColor{1.0f, 0.82f, 0.15f, 1.0f};
+        // How the tracked Pal's marker looks, so a real one cannot be taken for a spot where
+        // one might spawn (Kenny 11-29: "some red flashing or something"). kind = its
+        // TrackKind; -1 = any other marker.
+        static auto kind_color(int kind, const Engine::FLinearColor_& other) -> Engine::FLinearColor_
+        {
+            return kind == TrackLive         ? Engine::FLinearColor_{1.0f, 0.10f, 0.06f, 1.0f}
+                   : kind == TrackRemembered ? Engine::FLinearColor_{1.0f, 0.50f, 0.08f, 1.0f}
+                                             : other;
+        }
+        // 0..1 and back once a second, smoothly.
+        static auto pulse(std::chrono::steady_clock::time_point now) -> double
+        {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            return 0.5 - 0.5 * std::cos(static_cast<double>(ms % 1000) / 1000.0 * 2.0 * OffScreen::kPi);
+        }
+        size_t m_wm_arrows = 0;   // markers on the ring right now
         WorldMark m_wm[1 + kWorldItemSlots];
         std::vector<WorldItems::Item> m_world_items;   // what the item slots show
         std::chrono::steady_clock::time_point m_next_world_items{};
@@ -9554,6 +9598,16 @@ inline bool g_wp_on = false;
             };
             for (auto& m : m_wm)
             {
+                if (&m == &m_wm[0])
+                {
+                    FStaticConstructObjectParameters hp{image_class, m_wm_canvas};
+                    m.halo = UObjectGlobals::StaticConstructObject(hp);
+                    m.halo_slot = m.halo ? add_child(m.halo, 0.5, 0.5) : nullptr;
+                    if (m.halo_slot)
+                    {
+                        Style::make_round(m.halo, kHaloPx / 2.0);
+                    }
+                }
                 FStaticConstructObjectParameters ip{image_class, m_wm_canvas};
                 m.icon = UObjectGlobals::StaticConstructObject(ip);
                 m.icon_slot = m.icon ? add_child(m.icon, 0.5, 1.0) : nullptr;   // bottom tip on the spot
@@ -9569,7 +9623,10 @@ inline bool g_wp_on = false;
                     Engine::ParamsSetRenderScale rs{{0.6, 0.6}};
                     Engine::call(m.label, L"SetRenderScale", rs);
                 }
-                for (UObject* w : {m.icon, m.label})
+                FStaticConstructObjectParameters ap{image_class, m_wm_canvas};
+                m.arrow = UObjectGlobals::StaticConstructObject(ap);
+                m.arrow_slot = m.arrow ? add_child(m.arrow, 0.5, 0.5) : nullptr;
+                for (UObject* w : {m.icon, m.label, m.arrow, m.halo})
                 {
                     if (w)
                     {
@@ -9588,7 +9645,7 @@ inline bool g_wp_on = false;
             {
                 return;
             }
-            for (UObject* w : {m.icon, m.label})
+            for (UObject* w : {m.icon, m.label, m.arrow, m.halo})
             {
                 if (w)
                 {
@@ -9598,6 +9655,8 @@ inline bool g_wp_on = false;
             }
             m.shown = false;
             m.label_shown = false;
+            m.arrow_shown = false;
+            m.halo_shown = false;
         }
 
         static auto world_item_name(int id) -> std::wstring
@@ -9771,8 +9830,9 @@ inline bool g_wp_on = false;
             {
                 m_next_world_items_log = now + std::chrono::seconds(60);
                 Output::send<LogLevel::Default>(
-                    STR("[Lodestone] world items: {} in range, {} shown, nearest {} {:.0f}m (took {}us)\n"), in_range,
-                    m_world_items.size(), layer_key(m_world_items.front().layer),
+                    STR("[Lodestone] world items: {} in range, {} shown ({} markers out of view with an arrow), nearest {} "
+                        "{:.0f}m (took {}us)\n"),
+                    in_range, m_world_items.size(), m_wm_arrows, layer_key(m_world_items.front().layer),
                     m_world_items.front().dist / 100.0,
                     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - now)
                         .count());
@@ -9780,29 +9840,91 @@ inline bool g_wp_on = false;
             return true;
         }
 
-        // Put one marker on its spot for this frame. An empty name = icon only. Without a
-        // height it is drawn level with the player: right direction, no up/down.
-        auto draw_world_mark(WorldMark& m, UObject* pc, const wchar_t* icon, const Engine::FLinearColor_& color,
-                             double wx, double wy, double wz, bool has_z, const std::wstring& name, double px,
-                             double py, double pz) -> void
+        // One marker to show this frame, and where place_world_marks put it.
+        struct MarkReq
         {
-            if (!m.icon_slot)
+            WorldMark* m;
+            const wchar_t* icon;
+            Engine::FLinearColor_ color;
+            double wx, wy, wz;     // no known height = the player's: right direction, no up/down
+            std::wstring name;     // empty = no label while it is in view
+            bool first;            // the tracked Pal: never the one without an arrow
+            int kind = -1;         // the tracked Pal's TrackKind (see kind_color)
+            double dist = 0.0;
+            bool show = false;
+            bool off = false;      // out of view: on the ring, with an arrow
+            double x = 0.0, y = 0.0;
+            double angle = 0.0;    // where the arrow points (see OffScreen)
+        };
+
+        // On its spot when that is in view, else on the ring (nearest WorldArrowMax).
+        auto place_world_marks(std::vector<MarkReq>& reqs, UObject* pc, double px, double py, double pz,
+                               double yaw, bool has_yaw) -> void
+        {
+            const bool know_screen = m_vp_w > 1.0 && m_vp_h > 1.0;
+            std::vector<size_t> off;
+            for (size_t i = 0; i < reqs.size(); ++i)
             {
+                MarkReq& r = reqs[i];
+                const double dx = r.wx - px, dy = r.wy - py, dz = r.wz - pz;
+                r.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                // Aim a little above the point: spawn points sit on the ground, effigies at their base.
+                ParamsProjectToWidget pp{pc, {r.wx, r.wy, r.wz + 120.0}, {}, false, false};
+                const bool ahead = Engine::call(m_wll, L"ProjectWorldLocationToWidgetPosition", pp) && pp.ReturnValue;
+                r.x = pp.ScreenPosition.X;
+                r.y = pp.ScreenPosition.Y;
+                if (ahead && (!know_screen || OffScreen::in_view(r.x, r.y, m_vp_w, m_vp_h)))
+                {
+                    r.show = true;
+                    continue;
+                }
+                if (know_screen && (ahead || has_yaw))
+                {
+                    r.angle = ahead ? OffScreen::toward(r.x, r.y, m_vp_w, m_vp_h) : OffScreen::turn(dx, dy, yaw);
+                    off.push_back(i);
+                }
+            }
+            std::stable_sort(off.begin(), off.end(), [&](size_t a, size_t b) {
+                return reqs[a].first != reqs[b].first ? reqs[a].first : reqs[a].dist < reqs[b].dist;
+            });
+            off.resize(std::min(off.size(), static_cast<size_t>(g_world_arrow_max)));
+            // Slot order, not distance, so two in the same direction do not trade places.
+            std::sort(off.begin(), off.end());
+            std::vector<double> angles;
+            for (size_t i : off)
+            {
+                angles.push_back(reqs[i].angle);
+            }
+            angles = OffScreen::spread(angles, OffScreen::kSeparation);
+            for (size_t k = 0; k < off.size(); ++k)
+            {
+                MarkReq& r = reqs[off[k]];
+                const auto at = OffScreen::ring(angles[k], m_vp_w, m_vp_h);
+                r.x = at.x;
+                r.y = at.y;
+                r.show = r.off = true;
+            }
+            m_wm_arrows = off.size();
+        }
+
+        auto draw_world_mark(const MarkReq& r, double pz) -> void
+        {
+            WorldMark& m = *r.m;
+            if (!m.icon_slot || !r.show)
+            {
+                hide_world_mark(m);
                 return;
             }
-            constexpr double isz = 34.0;
-            const double z = has_z ? wz : pz;
-            // Aim a little above the point: spawn points sit on the ground, effigies at their base.
-            ParamsProjectToWidget pp{pc, {wx, wy, z + 120.0}, {}, false, false};
-            if (!Engine::call(m_wll, L"ProjectWorldLocationToWidgetPosition", pp) || !pp.ReturnValue)
-            {
-                hide_world_mark(m);   // behind the camera
-                return;
-            }
-            const float sx = static_cast<float>(pp.ScreenPosition.X);
-            const float sy = static_cast<float>(pp.ScreenPosition.Y);
+            const double isz = r.kind == TrackLive         ? 48.0
+                               : r.kind == TrackRemembered ? 40.0
+                               : r.kind == TrackSpawn      ? 28.0
+                                                           : 34.0;
+            const wchar_t* const icon = r.icon;
+            const Engine::FLinearColor_ color = r.color;
             const auto now = std::chrono::steady_clock::now();
-            const bool same = m.drawn && m.cur_icon == icon && m.cur_color.R == color.R &&
+            const bool resized = m.size != isz;
+            m.size = isz;
+            const bool same = !resized && m.drawn && m.cur_icon == icon && m.cur_color.R == color.R &&
                               m.cur_color.G == color.G && m.cur_color.B == color.B;
             if (!same || (icon && !m.styled && now >= m.next_style))
             {
@@ -9831,15 +9953,79 @@ inline bool g_wp_on = false;
                 m.styled = tex != nullptr;
                 m.next_style = now + std::chrono::seconds(1);   // texture not loaded yet: try again
             }
-            Engine::ParamsSetOffsets io{sx, sy, static_cast<float>(isz), static_cast<float>(isz)};
-            Engine::call(m.icon_slot, L"SetOffsets", io);
-            const bool want_label = m.label_slot && !name.empty();
+            // The slot's point is the icon's bottom edge: on the ring, centre it instead.
+            const float sx = static_cast<float>(r.x);
+            const float sy = static_cast<float>(r.off ? r.y + isz / 2.0 : r.y);
+            const bool moved = !m.shown || resized || std::abs(sx - m.sx) >= 0.5f || std::abs(sy - m.sy) >= 0.5f ||
+                               r.off != m.off;
+            if (moved)
+            {
+                Engine::ParamsSetOffsets io{sx, sy, static_cast<float>(isz), static_cast<float>(isz)};
+                Engine::call(m.icon_slot, L"SetOffsets", io);
+            }
+            if (m.cur_kind != r.kind)
+            {
+                m.cur_kind = r.kind;
+                Engine::ParamsSetRenderOpacity ro{r.kind == TrackSpawn ? 0.6f : 1.0f};   // only a maybe
+                Engine::call(m.icon, L"SetRenderOpacity", ro);
+                if (m.label)
+                {
+                    Engine::ParamsSetTextColor tc{kind_color(r.kind, {1.0f, 1.0f, 1.0f, 0.95f}), 0};
+                    Engine::call(m.label, L"SetColorAndOpacity", tc);
+                }
+                if (m.arrow && m.arrow_styled)
+                {
+                    Engine::ParamsSetColorAndOpacity ac{kind_color(r.kind, kArrowColor)};
+                    Engine::call(m.arrow, L"SetColorAndOpacity", ac);
+                }
+                if (m.halo)
+                {
+                    Engine::ParamsSetColorAndOpacity hc{kind_color(r.kind, kArrowColor)};
+                    Engine::call(m.halo, L"SetColorAndOpacity", hc);
+                    // A steady glow for "last seen"; a real one's pulse overwrites both below.
+                    Engine::ParamsSetRenderOpacity ho{0.35f};
+                    Engine::call(m.halo, L"SetRenderOpacity", ho);
+                    Engine::ParamsSetRenderScale hs{{0.8, 0.8}};
+                    Engine::call(m.halo, L"SetRenderScale", hs);
+                }
+            }
+            const bool want_halo = m.halo_slot && (r.kind == TrackLive || r.kind == TrackRemembered);
+            if (want_halo)
+            {
+                if (moved || !m.halo_shown)
+                {
+                    Engine::ParamsSetOffsets ho{sx, sy - static_cast<float>(isz / 2.0), static_cast<float>(kHaloPx),
+                                                static_cast<float>(kHaloPx)};
+                    Engine::call(m.halo_slot, L"SetOffsets", ho);
+                }
+                if (r.kind == TrackLive)
+                {
+                    const double p = pulse(now);
+                    Engine::ParamsSetRenderOpacity ho{static_cast<float>(0.2 + 0.55 * p)};
+                    Engine::call(m.halo, L"SetRenderOpacity", ho);
+                    Engine::ParamsSetRenderScale hs{{0.8 + 0.2 * p, 0.8 + 0.2 * p}};
+                    Engine::call(m.halo, L"SetRenderScale", hs);
+                }
+            }
+            if (m.halo && want_halo != m.halo_shown)
+            {
+                Engine::ParamsSetVisibility v{want_halo ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
+                Engine::call(m.halo, L"SetVisibility", v);
+                m.halo_shown = want_halo;
+            }
+            // In view: name + distance for the nearest of its layer. On the ring: always the
+            // distance, and the name only for the tracked Pal.
+            const bool want_label = m.label_slot && (r.off || !r.name.empty());
             if (want_label)
             {
-                const double dx = wx - px, dy = wy - py, dz = z - pz;
-                std::wstring text = name;
+                const double dz = r.wz - pz;
+                std::wstring text;
+                if (!r.name.empty() && (!r.off || r.first))
+                {
+                    text = r.name + L"  ";
+                }
                 wchar_t buf[32];
-                std::swprintf(buf, std::size(buf), L"  %.0fm", std::sqrt(dx * dx + dy * dy + dz * dz) / 100.0);
+                std::swprintf(buf, std::size(buf), L"%.0fm", r.dist / 100.0);
                 text += buf;
                 if (std::abs(dz) >= 800.0)
                 {
@@ -9853,8 +10039,55 @@ inline bool g_wp_on = false;
                     Engine::call(m.label, L"SetText", st);
                     m.cur_text = text;
                 }
-                Engine::ParamsSetOffsets lo{sx, sy + 2.0f, 320.0f, 30.0f};
-                Engine::call(m.label_slot, L"SetOffsets", lo);
+                if (moved || !m.label_shown)
+                {
+                    // Under the icon, or over it when the arrow points down.
+                    const bool over = r.off && std::cos(r.angle * OffScreen::kPi / 180.0) < -0.2;
+                    Engine::ParamsSetOffsets lo{sx, over ? sy - static_cast<float>(isz) - 28.0f : sy + 2.0f, 320.0f,
+                                                30.0f};
+                    Engine::call(m.label_slot, L"SetOffsets", lo);
+                }
+            }
+            bool want_arrow = r.off && m.arrow_slot;
+            if (want_arrow && !m.arrow_styled)
+            {
+                UObject* tex =
+                    m_icons_ready.load(std::memory_order_acquire) ? layer_texture(L"T_icon_map_player") : nullptr;
+                if (tex)
+                {
+                    Engine::ParamsSetBrushFromTexture b{tex, false};
+                    Engine::call(m.arrow, L"SetBrushFromTexture", b);
+                    Style::make_image(m.arrow, kArrowPx);
+                    Engine::ParamsSetColorAndOpacity c{kind_color(r.kind, kArrowColor)};
+                    Engine::call(m.arrow, L"SetColorAndOpacity", c);
+                    m.arrow_styled = true;
+                }
+                want_arrow = m.arrow_styled;   // an unstyled image is a white square
+            }
+            // Rotating a widget makes Slate redraw: only on a change you can see.
+            const bool turned = std::abs(r.angle - m.angle) >= 1.0;
+            if (want_arrow && (moved || turned || !m.arrow_shown))
+            {
+                const double a = r.angle * OffScreen::kPi / 180.0, out = isz / 2.0 + kArrowPx / 2.0 + 3.0;
+                Engine::ParamsSetOffsets ao{static_cast<float>(r.x + out * std::sin(a)),
+                                            static_cast<float>(r.y - out * std::cos(a)),
+                                            static_cast<float>(kArrowPx), static_cast<float>(kArrowPx)};
+                Engine::call(m.arrow_slot, L"SetOffsets", ao);
+                Engine::ParamsSetRenderTransformAngle ra{static_cast<float>(r.angle)};
+                Engine::call(m.arrow, L"SetRenderTransformAngle", ra);
+                m.angle = r.angle;
+            }
+            if (m.arrow && want_arrow != m.arrow_shown)
+            {
+                Engine::ParamsSetVisibility v{want_arrow ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
+                Engine::call(m.arrow, L"SetVisibility", v);
+                m.arrow_shown = want_arrow;
+            }
+            if (moved)
+            {
+                m.sx = sx;
+                m.sy = sy;
+                m.off = r.off;
             }
             if (!m.shown)
             {
@@ -9867,6 +10100,36 @@ inline bool g_wp_on = false;
                 Engine::ParamsSetVisibility v{want_label ? Engine::Vis_HitTestInvisible : Engine::Vis_Collapsed};
                 Engine::call(m.label, L"SetVisibility", v);
                 m.label_shown = want_label;
+            }
+        }
+
+        // Screen size in widget units (m_vp_w / m_vp_h), re-read every 2 s.
+        auto refresh_viewport(std::chrono::steady_clock::time_point now) -> void
+        {
+            if (now < m_next_vp_check)
+            {
+                return;
+            }
+            m_next_vp_check = now + std::chrono::seconds(2);
+            auto* wll =
+                UObjectGlobals::StaticFindObject(nullptr, nullptr, STR("/Script/UMG.Default__WidgetLayoutLibrary"));
+            UObject* ctx = live_mm_pc();
+            struct
+            {
+                UObject* WorldContextObject{};
+                Engine::FVector2D_ ReturnValue{};
+            } vs{ctx, {}};
+            struct
+            {
+                UObject* WorldContextObject{};
+                float ReturnValue{};
+            } sc{ctx, 0.0f};
+            if (wll && ctx && Engine::call_sized(wll, L"GetViewportSize", vs) &&
+                Engine::call_sized(wll, L"GetViewportScale", sc) && sc.ReturnValue > 0.01f &&
+                vs.ReturnValue.X > 1.0 && vs.ReturnValue.Y > 1.0)
+            {
+                m_vp_w = vs.ReturnValue.X / sc.ReturnValue;
+                m_vp_h = vs.ReturnValue.Y / sc.ReturnValue;
             }
         }
 
@@ -9895,10 +10158,20 @@ inline bool g_wp_on = false;
                 Output::send<LogLevel::Default>(STR("[Lodestone] world marker projection {}\n"),
                                                 m_wll_ok ? STR("ready") : STR("UNAVAILABLE (layout mismatch)"));
             }
+            if (!active || m_wll_ok != 1)
+            {
+                for (auto& m : m_wm)
+                {
+                    hide_world_mark(m);
+                }
+                return;
+            }
+            refresh_viewport(std::chrono::steady_clock::now());
+            std::vector<MarkReq> reqs;
             // Slot 0: the tracked Pal.
             {
                 const Nearest* n = nullptr;
-                if (active && m_wll_ok == 1 && is_layer_on(kPalSpeciesLayer))
+                if (is_layer_on(kPalSpeciesLayer))
                 {
                     auto it = m_nearest.find(kPalSpeciesLayer);
                     if (it != m_nearest.end() && it->second.has_z)
@@ -9919,19 +10192,12 @@ inline bool g_wp_on = false;
                     {
                         name += m_track_kind == TrackRemembered ? L" last seen" : L" spawn";
                     }
-                    draw_world_mark(m_wm[0], pc, n->icon, n->color, n->wx, n->wy, n->wz, true, name, px, py, pz);
+                    reqs.push_back({&m_wm[0], n->icon, n->color, n->wx, n->wy, n->wz, std::move(name), true,
+                                    static_cast<int>(m_track_kind)});
                 }
             }
             // The rest: nearby items. A slot keeps its item while that item stays listed, so
             // icons are not repainted every time the distance order changes.
-            if (!active || m_wll_ok != 1)
-            {
-                for (int i = 1; i <= kWorldItemSlots; ++i)
-                {
-                    hide_world_mark(m_wm[i]);
-                }
-                return;
-            }
             if (refresh_world_items(px, py, pz))
             {
                 std::unordered_set<uint64_t> wanted, placed;
@@ -9986,9 +10252,14 @@ inline bool g_wp_on = false;
                     hide_world_mark(m);
                     continue;
                 }
-                draw_world_mark(m, pc, item->icon, {item->r, item->g, item->b, item->a}, item->x, item->y, item->z,
-                                item->has_z, item->label ? world_item_name(item->layer) : std::wstring{}, px, py,
-                                pz);
+                reqs.push_back({&m, item->icon, {item->r, item->g, item->b, item->a}, item->x, item->y,
+                                item->has_z ? item->z : pz,
+                                item->label ? world_item_name(item->layer) : std::wstring{}, false});
+            }
+            place_world_marks(reqs, pc, px, py, pz, yaw, has_yaw);
+            for (const auto& r : reqs)
+            {
+                draw_world_mark(r, pz);
             }
         }
 
@@ -11911,29 +12182,9 @@ inline bool g_wp_on = false;
 
             // Room around the strip, from its anchor/offset and the screen size (refreshed
             // every 2 s). Unknown screen size = unlimited room = the old placement.
-            if (edges && now >= m_next_vp_check)
+            if (edges)
             {
-                m_next_vp_check = now + std::chrono::seconds(2);
-                auto* wll = UObjectGlobals::StaticFindObject(nullptr, nullptr,
-                                                             STR("/Script/UMG.Default__WidgetLayoutLibrary"));
-                UObject* ctx = live_mm_pc();
-                struct
-                {
-                    UObject* WorldContextObject{};
-                    Engine::FVector2D_ ReturnValue{};
-                } vs{ctx, {}};
-                struct
-                {
-                    UObject* WorldContextObject{};
-                    float ReturnValue{};
-                } sc{ctx, 0.0f};
-                if (wll && ctx && Engine::call_sized(wll, L"GetViewportSize", vs) &&
-                    Engine::call_sized(wll, L"GetViewportScale", sc) && sc.ReturnValue > 0.01f &&
-                    vs.ReturnValue.X > 1.0 && vs.ReturnValue.Y > 1.0)
-                {
-                    m_vp_w = vs.ReturnValue.X / sc.ReturnValue;
-                    m_vp_h = vs.ReturnValue.Y / sc.ReturnValue;
-                }
+                refresh_viewport(now);
             }
             const double kHuge = 1e9;
             double room_l = kHuge, room_r = kHuge, room_below = kHuge, room_above = kHuge;
@@ -12192,12 +12443,26 @@ inline bool g_wp_on = false;
                     m.cur_color = p.color;
                     m.styled = true;
                 }
-                Engine::ParamsSetOffsets io{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(isz),
-                                            static_cast<float>(isz)};
+                // A real tracked Pal: bigger, pulsing, red distance. Last seen: orange.
+                const int kind = p.layer == kPalSpeciesLayer ? static_cast<int>(m_track_kind) : -1;
+                const double msz = kind == TrackLive         ? isz * (1.2 + 0.25 * pulse(now))
+                                   : kind == TrackRemembered ? isz * 1.15
+                                                             : isz;
+                if (m.label && m.cur_kind != kind)
+                {
+                    Engine::ParamsSetTextColor tc{kind_color(kind, {1.0f, 1.0f, 1.0f, 0.95f}), 0};
+                    Engine::call(m.label, L"SetColorAndOpacity", tc);
+                    m.cur_kind = kind;
+                }
+                Engine::ParamsSetOffsets io{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(msz),
+                                            static_cast<float>(msz)};
                 Engine::call(m.icon_slot, L"SetOffsets", io);
                 // Off the arc reads as "not in view": dimmed, so it never passes for a target
                 // you are facing. Only re-set on a change of zone.
-                const float opacity = (p.zone == ZoneArc) ? 1.0f : 0.7f;
+                // A spot where the tracked Pal might spawn is dimmed too; a real one never is.
+                const float opacity = kind == TrackLive ? 1.0f
+                                                        : ((p.zone == ZoneArc) ? 1.0f : 0.7f) *
+                                                              (kind == TrackSpawn ? 0.6f : 1.0f);
                 if (m.cur_opacity != opacity)
                 {
                     Engine::ParamsSetRenderOpacity ro{opacity};

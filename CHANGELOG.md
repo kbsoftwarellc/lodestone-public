@@ -4,6 +4,16 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.4.3 — 2026-11-29
+- In-world markers that are out of view (behind you, off to a side, above or below)
+  no longer disappear: they move to a ring around the middle of the screen, with an
+  arrow toward them and the distance. Right = turn right, bottom = behind you.
+- The nearest `WorldArrowMax` (8, up to 16, 0 = off) get one, the tracked Pal always
+  first. Icons in the same direction spread out; each arrow still points the real way.
+- A real tracked Pal stands out from a spot where one might spawn. Real: bigger icon,
+  pulsing red glow, red text (bigger, pulsing, red distance on the compass). Last
+  seen: steady orange. Possible spawn: smaller and faded.
+
 ## 0.4.2 — 2026-11-29 (commit 7b4013d, DLL sha256 2e79360a…)
 - Track a Pal: a spawn point is ruled out as soon as another Pal from its list is
   seen there, before you reach it (a point spawns one group at a time). It stays

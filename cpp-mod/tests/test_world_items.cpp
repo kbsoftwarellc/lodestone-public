@@ -1,9 +1,11 @@
 // Native unit test for the in-world item picker and the height tables (no engine).
 #include "../mods/CairnMap/src/cairn_data.hpp"
+#include "../mods/CairnMap/src/cairn_offscreen.hpp"
 #include "../mods/CairnMap/src/cairn_point_z.hpp"
 #include "../mods/CairnMap/src/cairn_spawn_tell.hpp"
 #include "../mods/CairnMap/src/cairn_world_items.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
@@ -79,6 +81,44 @@ int main()
         check(reachable(-60000, -61000.0) && reachable(-60000, -50000.0), "in the room with it");
         check(!reachable(-60000, -75000.0) && !reachable(-60000, -42000.0), "not from a room above or below");
         check(reachable(500, -60000.0), "surface points are never filtered");
+    }
+    // Markers out of view: 0 = up, 90 = right, 180 = down, -90 = left.
+    {
+        using namespace OffScreen;
+        const auto close = [](double a, double b) { return std::abs(a - b) < 0.001; };
+        // Facing +X (yaw 0): +Y is to the right. Facing +Y (yaw 90): -X is.
+        check(close(turn(1, 0, 0), 0) && close(turn(0, 1, 0), 90) && close(turn(0, -1, 0), -90), "turn: facing +X");
+        check(close(std::abs(turn(-1, 0, 0)), 180), "turn: behind");
+        check(close(turn(0, 1, 90), 0) && close(turn(-1, 0, 90), 90), "turn: facing +Y");
+        check(close(turn(1, 0, -270), turn(1, 0, 90)) && close(turn(1, 0, 450), turn(1, 0, 90)), "turn: any yaw");
+        check(close(toward(5000, 540, 1920, 1080), 90) && close(toward(960, -900, 1920, 1080), 0), "toward an edge");
+        check(in_view(960, 540, 1920, 1080) && !in_view(10, 540, 1920, 1080) && !in_view(960, 1075, 1920, 1080),
+              "in view");
+        const Vec below = ring(180, 1920, 1080), right = ring(90, 1920, 1080);
+        check(close(below.x, 960) && below.y > 800 && below.y < 1080, "behind = bottom middle");
+        check(close(right.y, 540) && right.x > 1500 && right.x < 1920, "right = right side");
+
+        check(spread({}, 14).empty() && spread({33}, 14)[0] == 33, "none or one: unchanged");
+        const auto apart = spread({-90, 0, 90}, 14);
+        check(close(apart[0], -90) && close(apart[1], 0) && close(apart[2], 90), "already apart: unchanged");
+        const auto same = spread({50, 50, 50}, 14);
+        check(close(same[0], 36) && close(same[1], 50) && close(same[2], 64), "same direction: fans out in order");
+        // Straight behind, on both sides of the +-180 seam: 4 degrees apart, not 356.
+        const auto seam = spread({178, -178}, 14);
+        const Vec l = ring(seam[1], 1920, 1080), r = ring(seam[0], 1920, 1080);
+        check(close(std::abs(std::remainder(seam[0] - seam[1], 360.0)), 14) && l.x < r.x, "across the seam");
+        for (const auto& in : {std::vector<double>{10, 12, 13, 40, 41, 170, -175, -178},
+                               std::vector<double>(8, 180.0), std::vector<double>(16, -90.0)})
+        {
+            auto out = spread(in, 14);
+            for (size_t i = 0; i < out.size(); ++i)
+            {
+                for (size_t j = 0; j < i; ++j)
+                {
+                    check(std::abs(std::remainder(out[i] - out[j], 360.0)) > 13.999, "no overlap");
+                }
+            }
+        }
     }
     // Which spawn point a Pal came from: area 1 can spawn it, area 2 cannot.
     {
