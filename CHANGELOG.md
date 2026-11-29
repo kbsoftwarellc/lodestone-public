@@ -4,7 +4,7 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.3.3 — 2026-11-29
+## 0.3.3 — 2026-11-29 (commit 67ead89, DLL sha256 c2f9323f…)
 - Track a Pal: a real one always beats a possible spawn spot, however far away it
   is. The target is the nearest one in view, else one seen in the last 3 minutes
   (the marker says "last seen"), else a spawn spot.
