@@ -4,7 +4,7 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
-## 0.6.1 — 2026-11-29
+## 0.6.1 — 2026-11-29 (commit ec1e5ad, DLL sha256 e46677dc…)
 - A treasure chest's icon goes away once the chest is looted and removed, and comes
   back when a chest is seen there again: in the world, on the compass, the minimap
   and the map. An opened chest that is still there keeps its icon. Focus on a chest
