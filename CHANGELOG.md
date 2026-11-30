@@ -4,6 +4,19 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.6.1 — 2026-11-29
+- A treasure chest's icon goes away once the chest is looted and removed, and comes
+  back when a chest is seen there again: in the world, on the compass, the minimap
+  and the map. An opened chest that is still there keeps its icon. Focus on a chest
+  ends when its icon goes.
+- It only goes when you are close (40 m, or up to 100 m when chests show from twice
+  that far) and a new scan agrees. A respawned chest is noticed once it loads near
+  you, not from across the map.
+- A spot where no chest was seen this session (say, looted before a restart) is hidden
+  after about 3 s within 40 m, but only once another chest has shown from 80 m or
+  more. Nothing is saved: after a restart every icon is back until then.
+- Hidden chests are kept through a death or a fast travel, not into another world.
+
 ## 0.6.0 — 2026-11-29 (commit b916a9d, DLL sha256 e26e665f…)
 - Hunting grounds (new layer, on by default): up to 8 places on the map where the
   most species you have caught fewer than `CatchBelow` (5) of can spawn. Each shows

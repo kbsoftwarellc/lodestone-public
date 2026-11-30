@@ -64,11 +64,12 @@
 #include "cairn_offscreen.hpp"
 #include "cairn_focus.hpp"
 #include "cairn_hunt.hpp"
+#include "cairn_spots.hpp"
 
 // The release number. Bump with mod/Info.json and CHANGELOG.md on every build that is
 // handed to anyone: it shows in the map panel title and the load line of UE4SS.log, so a
 // player can tell which build they run.
-#define LODESTONE_VERSION L"0.6.0"
+#define LODESTONE_VERSION L"0.6.1"
 #include "cairn_project.hpp"
 
 namespace CairnMap
@@ -2186,8 +2187,24 @@ inline bool g_wp_on = false;
             kLiveDungeon,
             kLiveSchematic,
             kLivePal,
+            kLiveChest,   // not in the rotation: its own clock, read by tick_chests
             kLiveKinds
         };
+        // Treasure chests come and go at fixed spots (Data::kLayers[kChestLayer]). A looted
+        // one is removed and respawns later; its icon follows (see tick_chests). Same thread
+        // rules as the rest of the HUD state.
+        static constexpr int kChestLayer = 12;
+        static_assert(std::wstring_view{Data::kLayers[kChestLayer].key} == L"Chest");
+        Spots::Tracker m_chests;
+        std::vector<LiveCand> m_chest_cands;    // the last published list
+        std::chrono::steady_clock::time_point m_chest_list_at{};    // when its walk started; 0 = none yet
+        std::unordered_set<int> m_chests_open;  // opened but not removed yet (log only)
+        std::wstring m_chest_world;             // WorldSaveDirectoryName they belong to
+        bool m_chest_world_check = true;        // the world may have changed: ask before judging
+        std::chrono::steady_clock::time_point m_chest_world_until{};
+        static constexpr auto kChestWalk = std::chrono::milliseconds(2000);
+        static constexpr double kChestMatch = 500.0;     // a chest within 5 m of a spot is that spot's
+        static constexpr double kChestMatchZ = 2000.0;   // 20 m: it is set down on the ground below
         // Live actors near the player, per layer, for the in-world markers. Filled by
         // refresh_live_nearest; each is slot-checked again before every use, so one that
         // is gone (egg picked up) loses its marker at once. Game-thread driver only.
@@ -2210,6 +2227,9 @@ inline bool g_wp_on = false;
         std::chrono::steady_clock::time_point m_next_pal_walk{};    // update thread: tracked-Pal clock
         bool m_live_off_sent[kLiveKinds]{};                         // update thread: empty list published
         std::atomic<bool> m_track_want_walk{false};   // game thread: a reached point is ready to judge
+        std::chrono::steady_clock::time_point m_next_chest_walk{};   // update thread
+        std::atomic<bool> m_chest_want_walk{false};   // game thread: an empty chest spot is ready to judge
+        std::chrono::steady_clock::time_point m_chest_walk_at{};   // guarded by m_live_mx: chest walk START
         std::chrono::steady_clock::time_point m_pal_walk_at{};   // guarded by m_live_mx: Pal walk START
         std::atomic<bool> m_live_player_ok{false};   // game thread has a player; gates the walks
         // The controller the game thread last validated, with its object-array slot, for
@@ -5394,6 +5414,7 @@ inline bool g_wp_on = false;
                 {kDungeonLayer, L"PalDungeonEntrance"},
                 {kSchematicLayer, L"BP_LevelObject_ItemPickupTower_C"},
                 {kLuckyLayer, L"PalCharacter"},
+                {kChestLayer, L"PalMapObjectTreasureBox"},
             };
             // The Pal walk feeds three layers (Lucky, Catch, tracked Pal), the dungeon walk two.
             const bool tracking = !g_track_pal.empty() && is_layer_on(kPalSpeciesLayer);
@@ -5430,6 +5451,11 @@ inline bool g_wp_on = false;
                 kind = kLivePal;
                 m_next_pal_walk = now + std::min<std::chrono::milliseconds>(kTrackWalk, rotate);
             }
+            else if (wanted[kLiveChest] && (m_chest_want_walk.exchange(false) || now >= m_next_chest_walk))
+            {
+                kind = kLiveChest;
+                m_next_chest_walk = now + kChestWalk;
+            }
             else if (now >= m_next_live_walk)
             {
                 m_next_live_walk = now + rotate;
@@ -5437,7 +5463,7 @@ inline bool g_wp_on = false;
                 {
                     const int k = m_live_walk_idx;
                     m_live_walk_idx = (m_live_walk_idx + 1) % kLiveKinds;
-                    if (wanted[k] && !(tracking && k == kLivePal))
+                    if (wanted[k] && k != kLiveChest && !(tracking && k == kLivePal))
                     {
                         kind = k;
                     }
@@ -5465,6 +5491,242 @@ inline bool g_wp_on = false;
             if (kind == kLivePal)
             {
                 m_pal_walk_at = now;
+            }
+            if (kind == kLiveChest)
+            {
+                m_chest_walk_at = now;
+            }
+        }
+
+        // ---- Treasure chests: hide a looted one's icon until it respawns (Kenny 11-29).
+
+        // Which server/save this is, so chests hidden in one world are not hidden in the
+        // next. The game replicates it to every client. Empty = not known (yet).
+        auto world_save_name() -> std::wstring
+        {
+            UObject* const pc = live_mm_pc();
+            auto* gs = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr,
+                                                                  STR("/Script/Engine.Default__GameplayStatics"));
+            struct
+            {
+                UObject* WorldContextObject{};
+                UObject* ReturnValue{};
+            } p{pc, nullptr};
+            if (!pc || !gs || !Engine::call_sized(gs, L"GetGameState", p) || !p.ReturnValue)
+            {
+                return {};
+            }
+            struct RawString   // FString: a TArray of characters, the terminator counted
+            {
+                const wchar_t* data;
+                int32_t num, max;
+            };
+            const auto* name =
+                p.ReturnValue->GetValuePtrByPropertyNameInChain<RawString>(STR("WorldSaveDirectoryName"));
+            if (!name || !name->data || name->num < 2 || name->num > 256)
+            {
+                return {};
+            }
+            return std::wstring(name->data, static_cast<size_t>(name->num - 1));
+        }
+
+        // Is this chest actor a chest standing in the world? One with no live data behind
+        // it, or handed back to the game's pool for reuse, is not -- though the actor can
+        // still exist. Opened does not matter: it stays until it is removed.
+        static auto chest_present(UObject* o, bool& opened) -> bool
+        {
+            opened = false;
+            auto** model = o->GetValuePtrByPropertyNameInChain<UObject*>(STR("MapObjectModel"));
+            if (!model || !*model)
+            {
+                return false;
+            }
+            // FPalMapObjectPoolSpawnState: bool bSpawnedInWorld @0, uint32 Revision @4. A
+            // revision of 0 means the pool never touched it, and the flag says nothing.
+            if (const auto* pool = o->GetValuePtrByPropertyNameInChain<uint8_t>(STR("PoolSpawnState")))
+            {
+                if (*reinterpret_cast<const uint32_t*>(pool + 4) > 0 && pool[0] == 0)
+                {
+                    return false;
+                }
+            }
+            auto** concrete = (*model)->GetValuePtrByPropertyNameInChain<UObject*>(STR("ConcreteModel"));
+            if (concrete && *concrete)
+            {
+                const auto* disposed = (*concrete)->GetValuePtrByPropertyNameInChain<uint8_t>(STR("bDisposed"));
+                if (disposed && *disposed)
+                {
+                    return false;
+                }
+                const auto* open = (*concrete)->GetValuePtrByPropertyNameInChain<uint8_t>(STR("bOpened"));
+                opened = open && *open;
+            }
+            return true;
+        }
+
+        // The chest spot this position belongs to, or -1 (enemy camps, fishing and dungeon
+        // chests have none).
+        static auto chest_spot(double x, double y, double z) -> int
+        {
+            const auto& layer = Data::kLayers[kChestLayer];
+            for (size_t i = 0; i < layer.count; ++i)
+            {
+                const double dx = layer.points[i].x - x, dy = layer.points[i].y - y;
+                if (dx * dx + dy * dy <= kChestMatch * kChestMatch)
+                {
+                    const int32_t sz = Data::kLayerZ[kChestLayer].z[i];
+                    return sz == INT32_MIN || std::abs(sz - z) <= kChestMatchZ ? static_cast<int>(i) : -1;
+                }
+            }
+            return -1;
+        }
+
+        auto chest_gone(int layer, size_t point) const -> bool
+        {
+            return layer == kChestLayer && m_chests.gone(static_cast<int>(point));
+        }
+
+        // 4 times a second: which chest spots near the player are empty now?
+        auto tick_chests(double px, double py, double pz, std::chrono::steady_clock::time_point now) -> void
+        {
+            if (m_chest_world_check)
+            {
+                const std::wstring world = world_save_name();
+                if (m_chest_world_until == std::chrono::steady_clock::time_point{})
+                {
+                    m_chest_world_until = now + std::chrono::seconds(10);
+                }
+                if (world.empty() && now < m_chest_world_until)
+                {
+                    return;   // not replicated yet: ask again before judging anything
+                }
+                if (world.empty() || world != m_chest_world)
+                {
+                    show_all_chests();
+                    m_chests.clear();
+                }
+                m_chests.pause();
+                m_chests_open.clear();
+                m_chest_world = world;
+                m_chest_world_check = false;
+                m_chest_world_until = {};
+                m_chest_list_at = {};   // wait for a list from this world
+            }
+            if (!is_layer_on(kChestLayer))
+            {
+                m_chests.pause();
+                m_chest_list_at = {};
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_live_mx);
+                if (m_live_cands_fresh[kLiveChest])
+                {
+                    m_live_cands_fresh[kLiveChest] = false;
+                    m_chest_cands = m_live_cands[kLiveChest];
+                    m_chest_list_at = m_live_cands_walked[kLiveChest] ? m_chest_walk_at
+                                                                      : std::chrono::steady_clock::time_point{};
+                }
+            }
+            if (m_chest_list_at == std::chrono::steady_clock::time_point{})
+            {
+                return;   // no scan yet: an empty list means nothing
+            }
+            const auto& layer = Data::kLayers[kChestLayer];
+            std::unordered_set<int> here;
+            for (const auto& c : m_chest_cands)
+            {
+                // Cheapest test first: other things share this class, and chest_present
+                // looks several properties up by name.
+                double x = 0, y = 0, z = 0;
+                if (!slot_live(c.obj, c.idx) || !Engine::actor_location(c.obj, x, y, z) || (x == 0.0 && y == 0.0) ||
+                    std::hypot(x - px, y - py) > Spots::kSane)
+                {
+                    continue;
+                }
+                const int spot = chest_spot(x, y, z);
+                bool opened = false;
+                if (spot < 0 || !chest_present(c.obj, opened))
+                {
+                    continue;
+                }
+                here.insert(spot);
+                if (opened && m_chests_open.insert(spot).second)
+                {
+                    Output::send<LogLevel::Default>(STR("[Lodestone] chest at ({}, {}): opened, still there\n"),
+                                                    layer.points[spot].x, layer.points[spot].y);
+                }
+            }
+            auto ms = [](std::chrono::steady_clock::time_point t) -> int64_t {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
+            };
+            for (size_t i = 0; i < layer.count; ++i)
+            {
+                const int spot = static_cast<int>(i);
+                const int32_t sz = Data::kLayerZ[kChestLayer].z[i];
+                const double dx = layer.points[i].x - px, dy = layer.points[i].y - py;
+                const double dz = sz == INT32_MIN ? 0.0 : sz - pz;
+                const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const bool present = here.contains(spot);
+                if (!present && dist > Spots::kMaxReach && !m_chests.known(spot))
+                {
+                    continue;
+                }
+                const auto change = m_chests.update(spot, present, dist, ms(now), ms(m_chest_list_at));
+                if (change == Spots::Change::None)
+                {
+                    continue;
+                }
+                const bool gone = change == Spots::Change::Gone;
+                const bool was_open = m_chests_open.erase(spot) > 0;
+                show_chest(spot, !gone);
+                Output::send<LogLevel::Default>(
+                    STR("[Lodestone] chest at ({}, {}): {}, {:.0f}m away ({} hidden now; farthest chest seen {:.0f}m)\n"),
+                    layer.points[i].x, layer.points[i].y,
+                    !gone      ? STR("back, icon shown")
+                    : was_open ? STR("looted and removed, icon hidden")
+                               : STR("none there, icon hidden"),
+                    dist / 100.0, m_chests.gone_count(), m_chests.farthest() / 100.0);
+            }
+            if (m_chests.take_want_walk())
+            {
+                m_chest_want_walk.store(true);
+            }
+        }
+
+        // Put a chest's big-map icon in line with the tracker. The rest of the HUD asks
+        // chest_gone each time it draws. With the map closed only the flag changes;
+        // opening it applies the flags.
+        auto show_chest(int spot, bool show) -> void
+        {
+            const auto& p = Data::kLayers[kChestLayer].points[spot];
+            const bool map_up = m_map_shown && !m_collapsed && m_layer_canvas &&
+                                slot_live(m_layer_canvas, m_layer_canvas_idx);
+            const size_t pooled = std::min(m_emit_cursor, m_dots.size());
+            for (size_t i = 0; i < pooled; ++i)
+            {
+                Dot& d = m_dots[i];
+                if (d.layer_id == kChestLayer && std::abs(d.wx - p.x) < 1.0 && std::abs(d.wy - p.y) < 1.0)
+                {
+                    d.base_hidden = !show;
+                    if (map_up && d.slot)
+                    {
+                        apply_dot(i);
+                    }
+                    break;
+                }
+            }
+            m_next_compass_recompute = {};
+            m_next_world_items = {};
+        }
+        auto show_all_chests() -> void
+        {
+            for (size_t i = 0; i < Data::kLayers[kChestLayer].count; ++i)
+            {
+                if (m_chests.gone(static_cast<int>(i)))
+                {
+                    show_chest(static_cast<int>(i), true);
+                }
             }
         }
 
@@ -5814,15 +6076,23 @@ inline bool g_wp_on = false;
                 {
                     m_sights.clear();
                 }
+                m_chests.pause();   // loading: an empty spot means nothing
+                m_chest_world_check = true;   // even a short gap can be another world
                 return;
             }
             m_no_player_since = {};
             m_live_player_ok.store(true);
             track_reach_tick(px, py, now);
+            tick_chests(px, py, pz, now);
 
-            static constexpr int kLayerOf[kLiveKinds] = {kEggLayer, kDungeonLayer, kSchematicLayer, kLuckyLayer};
+            static constexpr int kLayerOf[kLiveKinds] = {kEggLayer, kDungeonLayer, kSchematicLayer, kLuckyLayer,
+                                                         kChestLayer};
             for (int kind = 0; kind < kLiveKinds; ++kind)
             {
+                if (kind == kLiveChest)
+                {
+                    continue;   // tick_chests reads its own list
+                }
                 std::vector<LiveCand> cands;
                 std::chrono::steady_clock::time_point pal_walk_at{};
                 {
@@ -7916,7 +8186,8 @@ inline bool g_wp_on = false;
                     }
                     if (emit_dot(image_class, pos,
                                  {static_cast<double>(layer.points[i].x), static_cast<double>(layer.points[i].y)},
-                                 color, layer.icon, kLayerDotPx, true, this_layer) != SIZE_MAX)
+                                 color, layer.icon, kLayerDotPx, !chest_gone(this_layer, i),
+                                 this_layer) != SIZE_MAX)
                     {
                         ++placed;
                     }
@@ -10410,6 +10681,15 @@ inline bool g_wp_on = false;
                     return;
                 }
             }
+            if (t.layer == kChestLayer)
+            {
+                const int spot = chest_spot(t.x, t.y, t.has_z ? t.z : 0.0);
+                if (spot >= 0 && m_chests.gone(spot))
+                {
+                    focus_end(t.name + L": looted or not there");
+                    return;
+                }
+            }
             if (t.layer == kPalSpeciesLayer && !t.moves && track_cleared(t.x, t.y, now))
             {
                 focus_end(t.name + L": none here");   // the tracker ruled this spot out
@@ -11077,7 +11357,7 @@ inline bool g_wp_on = false;
                 for (size_t i = 0; i < layer.count; ++i)
                 {
                     const double x = layer.points[i].x, y = layer.points[i].y;
-                    if (near_xy(x, y, item_r))
+                    if (near_xy(x, y, item_r) && !chest_gone(id, i))
                     {
                         const int32_t z = Data::kLayerZ[l].z[i];
                         add(id, spot_key(id, x, y), x, y, z, z != INT32_MIN, layer.icon, color, item_r);
@@ -13009,9 +13289,9 @@ inline bool g_wp_on = false;
                                                 Style::srgb8(layer.b), 1.0f};
                 for (size_t i = 0; i < layer.count; ++i)
                 {
-                    if (!WorldItems::reachable(Data::kLayerZ[id].z[i], pz))
+                    if (!WorldItems::reachable(Data::kLayerZ[id].z[i], pz) || chest_gone(id, i))
                     {
-                        continue;   // inside a dungeon the player is not in
+                        continue;   // inside a dungeon the player is not in, or a looted chest
                     }
                     place(static_cast<double>(layer.points[i].x), static_cast<double>(layer.points[i].y),
                           layer.icon, col);

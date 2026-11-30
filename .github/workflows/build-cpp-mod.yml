@@ -107,6 +107,12 @@ jobs:
             -I cpp-mod/mods/CairnMap/src \
             cpp-mod/tests/test_hunt.cpp -o test_hunt
           ./test_hunt
+      - name: Build and run chest spot tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra \
+            -I cpp-mod/mods/CairnMap/src \
+            cpp-mod/tests/test_spots.cpp -o test_spots
+          ./test_spots
       - name: Build and run in-world item tests
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra \
