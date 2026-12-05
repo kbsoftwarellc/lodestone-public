@@ -4,6 +4,25 @@ Every build handed to anyone gets a version. It shows in the map panel title
 ("Lodestone 0.3.0") and in `UE4SS.log` (`[Lodestone] v0.3.0 loaded`). Bump
 `LODESTONE_VERSION` in `dllmain.cpp`, `mod/Info.json` and this file together.
 
+## 0.3.3 — 2026-11-29 (commit 67ead89, DLL sha256 c2f9323f…)
+- Track a Pal: a real one always beats a possible spawn spot, however far away it
+  is. The target is the nearest one in view, else one seen in the last 3 minutes
+  (the marker says "last seen"), else a spawn spot.
+- One that drops out of view (you flew past) is remembered. It is forgotten when it
+  is caught or dead, or when you are within 50 m of where it was (height counts)
+  and it is not there.
+- The in-world marker shows a real one past `WorldMarkerRange`, the compass never
+  drops it for nearer markers, the minimap shows it instead of the spawn spots, and
+  the big map adds it as a bigger icon.
+
+## 0.3.2 — 2026-11-29 (commit 75532d4, DLL sha256 a5baa20e…)
+- Track a Pal: a spawn spot is checked about 2 seconds after you arrive, not up to
+  8. Layers that are off no longer take a turn in the live scan, the Pal scan runs
+  every second while a Pal is tracked, and a spot is checked as soon as you have
+  been there 1.5 s (time for its Pals to load in).
+- The other live layers (eggs, dungeons, schematics, lucky, catch) also update
+  sooner when some of them are off.
+
 ## 0.3.1 — 2026-11-27 (commit f10a6ac, DLL sha256 6362b66f…)
 - Fix: opening the map inside the World Tree drew nothing until the main map had
   been opened that session (0.3.0). The main-map fit is now saved in
